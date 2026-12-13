@@ -1,16 +1,23 @@
 //! WebSocket 服务模块
 //! 提供本地 WebSocket 服务供 VS Code 扩展实时通信
 
+use base64::{engine::general_purpose, Engine as _};
 use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(target_os = "windows")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::config::{get_preferred_port, init_server_status, PORT_RANGE};
+use super::automation_protocol;
+
+const WS_AUTH_TOKEN_BYTES: usize = 32;
 
 /// 消息类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +66,11 @@ pub enum WsMessage {
 
     /// 请求获取账号列表（包含 Token）
     #[serde(rename = "request.get_accounts_with_tokens")]
-    GetAccountsWithTokens { request_id: String },
+    GetAccountsWithTokens {
+        request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
 
     /// 请求获取当前账号
     #[serde(rename = "request.get_current_account")]
@@ -71,7 +82,17 @@ pub enum WsMessage {
         account_id: String,
         #[serde(default)]
         request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_on_switch: Option<bool>,
     },
+
+    #[serde(rename = "request.automation")]
+    Automation(automation_protocol::Request),
+
+    #[serde(rename = "response.automation")]
+    AutomationReply(automation_protocol::Reply),
 
     /// 请求设置语言
     #[serde(rename = "request.set_language")]
@@ -85,6 +106,8 @@ pub enum WsMessage {
     #[serde(rename = "request.add_account")]
     AddAccount {
         request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
         email: String,
         refresh_token: String,
         access_token: Option<String>,
@@ -93,7 +116,12 @@ pub enum WsMessage {
 
     /// 请求删除账号（扩展端删除后同步）
     #[serde(rename = "request.delete_account")]
-    DeleteAccountByEmail { request_id: String, email: String },
+    DeleteAccountByEmail {
+        request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
+        email: String,
+    },
 
     /// 通知数据已变更
     #[serde(rename = "request.data_changed")]
@@ -163,7 +191,6 @@ pub struct AccountInfo {
     pub name: Option<String>,
     pub is_current: bool,
     pub disabled: bool,
-    pub has_fingerprint: bool,
     pub last_used: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_tier: Option<String>,
@@ -177,7 +204,6 @@ pub struct AccountTokenInfo {
     pub name: Option<String>,
     pub is_current: bool,
     pub disabled: bool,
-    pub has_fingerprint: bool,
     pub last_used: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_tier: Option<String>,
@@ -236,12 +262,36 @@ impl WsServer {
 
 /// 全局 WebSocket 服务实例
 static WS_SERVER: std::sync::OnceLock<Arc<WsServer>> = std::sync::OnceLock::new();
+static WS_AUTH_TOKEN: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(generate_ws_auth_token);
 static PLUGIN_SWITCH_PENDING: std::sync::LazyLock<
     Mutex<HashMap<String, oneshot::Sender<PluginSwitchAccountResponsePayload>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(target_os = "windows")]
 static WSL_PREFIXES16: std::sync::LazyLock<Vec<(u8, u8)>> =
     std::sync::LazyLock::new(resolve_wsl_network_prefixes16);
+
+fn generate_ws_auth_token() -> String {
+    let mut bytes = [0u8; WS_AUTH_TOKEN_BYTES];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn ws_auth_token() -> &'static str {
+    WS_AUTH_TOKEN.as_str()
+}
+
+fn require_ws_auth(auth_token: Option<&str>, operation: &str) -> Result<(), String> {
+    let Some(token) = auth_token.map(str::trim).filter(|value| !value.is_empty()) else {
+        crate::modules::logger::log_warn(&format!("[WS] 拒绝未鉴权高危请求: {}", operation));
+        return Err("WebSocket 高危账号操作需要会话鉴权 token".to_string());
+    };
+    if token != ws_auth_token() {
+        crate::modules::logger::log_warn(&format!("[WS] 拒绝鉴权失败高危请求: {}", operation));
+        return Err("WebSocket 会话鉴权失败".to_string());
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "windows")]
 fn push_prefix16(prefixes: &mut Vec<(u8, u8)>, ip_str: &str) {
@@ -255,12 +305,19 @@ fn push_prefix16(prefixes: &mut Vec<(u8, u8)>, ip_str: &str) {
 }
 
 #[cfg(target_os = "windows")]
+fn hidden_wsl_output(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new("wsl.exe");
+    command.creation_flags(0x08000000);
+    command.args(args).output()
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_wsl_network_prefixes16() -> Vec<(u8, u8)> {
     let mut prefixes = Vec::new();
 
-    let resolv_output = std::process::Command::new("wsl.exe")
-        .args(["-e", "sh", "-c", "cat /etc/resolv.conf"])
-        .output();
+    let resolv_output = hidden_wsl_output(&["-e", "sh", "-c", "cat /etc/resolv.conf"]);
     if let Ok(output) = resolv_output {
         if output.status.success() {
             let content = String::from_utf8_lossy(&output.stdout);
@@ -276,9 +333,7 @@ fn resolve_wsl_network_prefixes16() -> Vec<(u8, u8)> {
         }
     }
 
-    let route_output = std::process::Command::new("wsl.exe")
-        .args(["-e", "sh", "-c", "ip route show default"])
-        .output();
+    let route_output = hidden_wsl_output(&["-e", "sh", "-c", "ip route show default"]);
     if let Ok(output) = route_output {
         if output.status.success() {
             let content = String::from_utf8_lossy(&output.stdout);
@@ -491,8 +546,8 @@ pub async fn start_server() {
         None => return,
     };
 
-    // 保存服务状态到共享文件（供 VS Code 扩展读取）
-    if let Err(e) = init_server_status(port) {
+    // 保存服务状态到共享文件（供 VS Code 扩展读取，含本进程会话鉴权 token）
+    if let Err(e) = init_server_status(port, ws_auth_token().to_string()) {
         crate::modules::logger::log_error(&format!("[WS] 保存服务状态失败: {}", e));
     }
 
@@ -550,7 +605,7 @@ async fn handle_connection(server: Arc<WsServer>, stream: TcpStream, addr: Socke
             msg = ws_receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if let Err(e) = handle_client_message(&server, &mut ws_sender, &text).await {
+                        if let Err(e) = handle_client_message(&server, &mut ws_sender, addr, &text).await {
                             crate::modules::logger::log_error(&format!("[WS] 处理消息失败: {}", e));
                         }
                     }
@@ -593,11 +648,22 @@ async fn handle_client_message(
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
+    peer: SocketAddr,
     text: &str,
 ) -> Result<(), String> {
     let msg: WsMessage = serde_json::from_str(text).map_err(|e| format!("解析消息失败: {}", e))?;
 
     match msg {
+        WsMessage::Automation(request) => {
+            let authorized = peer.ip().is_loopback()
+                && require_ws_auth(Some(&request.auth_token), "automation").is_ok();
+            let reply = super::automation::handle(request, authorized).await;
+            let json = serde_json::to_string(&WsMessage::AutomationReply(reply))
+                .map_err(|error| error.to_string())?;
+            sender.send(Message::Text(json.into())).await
+                .map_err(|error| error.to_string())?;
+        }
+
         WsMessage::Ping => {
             let pong = serde_json::to_string(&WsMessage::Pong).unwrap();
             sender
@@ -629,10 +695,15 @@ async fn handle_client_message(
             }
         }
 
-        WsMessage::GetAccountsWithTokens { request_id } => {
+        WsMessage::GetAccountsWithTokens {
+            request_id,
+            auth_token,
+        } => {
             crate::modules::logger::log_info("[WS] 收到获取账号列表(含Token)请求");
 
-            let response = match get_accounts_with_tokens_info() {
+            let response = match require_ws_auth(auth_token.as_deref(), "get_accounts_with_tokens")
+                .and_then(|_| get_accounts_with_tokens_info())
+            {
                 Ok((accounts, current_id)) => WsMessage::AccountsWithTokensResponse {
                     request_id,
                     accounts,
@@ -677,31 +748,47 @@ async fn handle_client_message(
         WsMessage::SwitchAccount {
             account_id,
             request_id,
+            runtime_target,
+            launch_on_switch,
         } => {
             crate::modules::logger::log_info("[WS] 收到切换请求");
 
             // 异步执行切换
             let server_clone = server.tx.clone();
             tokio::spawn(async move {
-                let dual_no_restart_enabled = crate::modules::config::get_user_config()
-                    .antigravity_dual_switch_no_restart_enabled;
-                let switch_result = if dual_no_restart_enabled {
-                    crate::modules::account::switch_account_dual_no_restart(
-                        &account_id,
-                        "manual",
-                        "tools.ws.request_switch_account",
-                        "ws_request_switch_account",
-                        None,
-                    )
-                    .await
-                } else {
-                    crate::modules::account::switch_account_internal(&account_id).await
+                let config = crate::modules::config::get_user_config();
+                let dual_no_restart_enabled = config.antigravity_launch_on_switch
+                    && config.antigravity_dual_switch_no_restart_enabled;
+                let target = resolve_ws_switch_target(runtime_target.as_deref(), launch_on_switch);
+                let desktop_switch = matches!(target, Ok(WsSwitchTarget::Desktop { .. }));
+                let switch_result = match target {
+                    Err(error) => Err(error),
+                    Ok(WsSwitchTarget::Desktop { launch_on_switch }) => {
+                        crate::commands::account::switch_account_desktop(
+                            account_id,
+                            launch_on_switch,
+                        )
+                        .await
+                    }
+                    Ok(WsSwitchTarget::Ide) if dual_no_restart_enabled => {
+                        crate::modules::account::switch_account_dual_no_restart(
+                            &account_id,
+                            "manual",
+                            "tools.ws.request_switch_account",
+                            "ws_request_switch_account",
+                            None,
+                        )
+                        .await
+                    }
+                    Ok(WsSwitchTarget::Ide) => {
+                        crate::modules::account::switch_account_internal(&account_id).await
+                    }
                 };
 
                 match switch_result {
                     Ok(account) => {
-                        // 无感双通道链路内已广播 account_switched，这里避免重复广播。
-                        if !dual_no_restart_enabled {
+                        // 桌面和无感双通道链路内已广播，避免重复 account_switched。
+                        if !desktop_switch && !dual_no_restart_enabled {
                             let msg = WsMessage::AccountSwitched {
                                 account_id: account.id,
                                 email: account.email,
@@ -772,6 +859,7 @@ async fn handle_client_message(
 
         WsMessage::AddAccount {
             request_id,
+            auth_token,
             email,
             refresh_token,
             access_token,
@@ -779,25 +867,23 @@ async fn handle_client_message(
         } => {
             crate::modules::logger::log_info("[WS] 收到添加账号请求");
 
-            let response = match handle_add_account(
-                &email,
-                &refresh_token,
-                access_token.as_deref(),
-                expires_at,
-            ) {
-                Ok(msg) => {
-                    // 广播数据变更（同时发送 Tauri 事件通知前端）
-                    broadcast_data_changed("extension_add_account");
-                    WsMessage::SuccessResponse {
-                        request_id,
-                        message: msg,
+            let response =
+                match require_ws_auth(auth_token.as_deref(), "add_account").and_then(|_| {
+                    handle_add_account(&email, &refresh_token, access_token.as_deref(), expires_at)
+                }) {
+                    Ok(msg) => {
+                        // 广播数据变更（同时发送 Tauri 事件通知前端）
+                        broadcast_data_changed("extension_add_account");
+                        WsMessage::SuccessResponse {
+                            request_id,
+                            message: msg,
+                        }
                     }
-                }
-                Err(e) => WsMessage::ErrorResponse {
-                    request_id,
-                    error: e,
-                },
-            };
+                    Err(e) => WsMessage::ErrorResponse {
+                        request_id,
+                        error: e,
+                    },
+                };
 
             if let Ok(json) = serde_json::to_string(&response) {
                 sender
@@ -807,10 +893,16 @@ async fn handle_client_message(
             }
         }
 
-        WsMessage::DeleteAccountByEmail { request_id, email } => {
+        WsMessage::DeleteAccountByEmail {
+            request_id,
+            auth_token,
+            email,
+        } => {
             crate::modules::logger::log_info("[WS] 收到删除账号请求");
 
-            let response = match handle_delete_account_by_email(&email) {
+            let response = match require_ws_auth(auth_token.as_deref(), "delete_account")
+                .and_then(|_| handle_delete_account_by_email(&email))
+            {
                 Ok(msg) => {
                     // 广播数据变更（同时发送 Tauri 事件通知前端）
                     broadcast_data_changed("extension_delete_account");
@@ -909,7 +1001,6 @@ fn get_accounts_info() -> Result<(Vec<AccountInfo>, Option<String>), String> {
                 name: acc.name.clone(),
                 is_current: current_id.as_ref() == Some(&acc.id),
                 disabled: acc.disabled,
-                has_fingerprint: acc.fingerprint_id.is_some(),
                 last_used: acc.last_used,
                 subscription_tier,
             }
@@ -939,7 +1030,6 @@ fn get_accounts_with_tokens_info() -> Result<(Vec<AccountTokenInfo>, Option<Stri
                 name: acc.name.clone(),
                 is_current: current_id.as_ref() == Some(&acc.id),
                 disabled: acc.disabled,
-                has_fingerprint: acc.fingerprint_id.is_some(),
                 last_used: acc.last_used,
                 subscription_tier,
                 refresh_token: acc.token.refresh_token.clone(),
@@ -971,7 +1061,6 @@ fn get_current_account_info() -> Result<Option<AccountInfo>, String> {
             name: acc.name.clone(),
             is_current: current_id.as_ref() == Some(&acc.id),
             disabled: acc.disabled,
-            has_fingerprint: acc.fingerprint_id.is_some(),
             last_used: acc.last_used,
             subscription_tier,
         }
@@ -1035,7 +1124,7 @@ fn handle_delete_account_by_email(email: &str) -> Result<String, String> {
 
 /// 处理语言设置请求
 fn handle_set_language(language: &str, source: Option<&str>) -> Result<String, String> {
-    use crate::modules::config::{self, UserConfig};
+    use crate::modules::config;
 
     if language.trim().is_empty() {
         return Err("语言不能为空".to_string());
@@ -1044,19 +1133,45 @@ fn handle_set_language(language: &str, source: Option<&str>) -> Result<String, S
     // 标准化语言代码为小写，确保格式一致
     let normalized = language.to_lowercase();
 
-    let current = config::get_user_config();
-    if current.language == normalized {
+    let mut changed = false;
+    config::patch_user_config(|current| {
+        changed = current.language != normalized;
+        if changed {
+            current.language = normalized.clone();
+        }
+        Ok(())
+    })?;
+
+    if !changed {
         return Ok(format!("语言已是 {}", normalized));
     }
-
-    let new_config = UserConfig {
-        language: normalized.clone(),
-        ..current
-    };
-
-    config::save_user_config(&new_config)?;
 
     broadcast_language_changed(&normalized, source.unwrap_or("ws"));
 
     Ok(format!("语言已更新为 {}", normalized))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsSwitchTarget {
+    Ide,
+    Desktop { launch_on_switch: bool },
+}
+
+fn resolve_ws_switch_target(
+    runtime_target: Option<&str>,
+    launch_on_switch: Option<bool>,
+) -> Result<WsSwitchTarget, String> {
+    match runtime_target
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "antigravity" => Ok(WsSwitchTarget::Desktop {
+            launch_on_switch: launch_on_switch.unwrap_or(false),
+        }),
+        "" | "antigravity_ide" if launch_on_switch.is_none() => Ok(WsSwitchTarget::Ide),
+        "" | "antigravity_ide" => Err("WS_SWITCH_LAUNCH_POLICY_INVALID".to_string()),
+        _ => Err("WS_SWITCH_TARGET_INVALID".to_string()),
+    }
 }

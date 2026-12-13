@@ -108,17 +108,25 @@ export interface CheckinStatusResponse {
   today_checked_in: boolean;
   active: boolean;
   streak_days: number;
-  daily_credit: number;
+  daily_credit?: number | null;
   today_credit?: number | null;
   next_streak_day?: number | null;
   is_streak_day?: boolean | null;
   checkin_dates?: string[] | null;
+  streak_bonus_days?: number | null;
+  streak_bonus_credit?: number | null;
 }
 
 export interface CheckinResponse {
   success: boolean;
+  already_claimed?: boolean;
+  warning?: string | null;
   message?: string | null;
   reward?: Record<string, unknown> | null;
+  credit?: number | null;
+  streak_days?: number | null;
+  is_streak_day?: boolean | null;
+  next_checkin_in?: number | null;
   nextCheckinIn?: number | null;
 }
 
@@ -133,4 +141,15 @@ export function getCheckinStreak(account: CodebuddyCnAccount): number | null {
 
 export function getLastCheckinTime(account: CodebuddyCnAccount): number | null {
   return account.last_checkin_time ?? null;
+}
+
+/** Keep launch pickers and the account overview on the same tier badge styles. */
+export function getCodebuddyTierBadgeClass(plan: string): string {
+  switch (plan.toUpperCase()) {
+    case 'FREE': return 'free';
+    case 'TRIAL': return 'trial';
+    case 'PRO': return 'pro';
+    case 'ENTERPRISE': return 'enterprise';
+    default: return 'unknown';
+  }
 }

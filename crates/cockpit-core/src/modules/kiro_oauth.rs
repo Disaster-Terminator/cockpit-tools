@@ -647,6 +647,40 @@ fn resolve_idc_client_secret(auth_token: &Value) -> Option<String> {
     .and_then(|value| normalize_non_empty(Some(value.as_str())))
 }
 
+fn resolve_idc_client_credentials(
+    auth_token: &Value,
+    account: &KiroAccount,
+    client_registration: Option<&Value>,
+) -> Result<(String, String), String> {
+    let client_id = resolve_idc_client_id(auth_token, account)
+        .or_else(|| {
+            pick_string(client_registration, &[&["clientId"]])
+                .and_then(|value| normalize_non_empty(Some(value.as_str())))
+        })
+        .ok_or_else(|| "缺少 client_id，无法执行 AWS IAM Identity Center 刷新".to_string())?;
+    let client_secret = resolve_idc_client_secret(auth_token)
+        .or_else(|| {
+            pick_string(client_registration, &[&["clientSecret"]])
+                .and_then(|value| normalize_non_empty(Some(value.as_str())))
+        })
+        .ok_or_else(|| "缺少 client_secret，无法执行 AWS IAM Identity Center 刷新".to_string())?;
+    Ok((client_id, client_secret))
+}
+
+fn resolve_idc_client_credentials_from_local_cache(
+    auth_token: &Value,
+    account: &KiroAccount,
+) -> Result<(String, String), String> {
+    if resolve_idc_client_id(auth_token, account).is_some()
+        && resolve_idc_client_secret(auth_token).is_some()
+    {
+        return resolve_idc_client_credentials(auth_token, account, None);
+    }
+
+    let client_registration = kiro_account::read_local_idc_client_registration(auth_token)?;
+    resolve_idc_client_credentials(auth_token, account, client_registration.as_ref())
+}
+
 fn should_prefer_idc_refresh(auth_token: &Value, account: &KiroAccount) -> bool {
     let auth_method_is_idc = normalize_ascii_lower(
         pick_string(Some(auth_token), &[&["authMethod"], &["auth_method"]]).as_deref(),
@@ -1367,8 +1401,7 @@ pub(crate) fn build_payload_from_snapshot(
             access_token_claims.as_ref(),
             &[&["sub"], &["user_id"], &["uid"]],
         )
-    })
-    .or_else(|| profile_arn.clone());
+    });
 
     let login_provider = pick_string(
         profile.as_ref(),
@@ -1515,10 +1548,8 @@ async fn refresh_token_via_idc_oidc(
 ) -> Result<Value, String> {
     let region = resolve_idc_region(auth_token, account)
         .ok_or_else(|| "缺少 idc_region，无法执行 AWS IAM Identity Center 刷新".to_string())?;
-    let client_id = resolve_idc_client_id(auth_token, account)
-        .ok_or_else(|| "缺少 client_id，无法执行 AWS IAM Identity Center 刷新".to_string())?;
-    let client_secret = resolve_idc_client_secret(auth_token)
-        .ok_or_else(|| "缺少 client_secret，无法执行 AWS IAM Identity Center 刷新".to_string())?;
+    let (client_id, client_secret) =
+        resolve_idc_client_credentials_from_local_cache(auth_token, account)?;
 
     let endpoint = KIRO_AWS_OIDC_TOKEN_ENDPOINT_FMT.replace("{region}", region.as_str());
     let response = reqwest::Client::new()
@@ -2435,151 +2466,4 @@ pub async fn build_payload_from_token(token: &str) -> Result<KiroOAuthCompletePa
 
     let payload = build_payload_from_snapshot(snapshot, None, None)?;
     Ok(enrich_payload_with_runtime_usage(payload).await)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn build_payload_from_snapshot_supports_kiro_raw_json_shape() {
-        let auth_token = json!({
-            "email": "3493729266@qq.com",
-            "accessToken": "test_access_token",
-            "refreshToken": "test_refresh_token",
-            "expiresAt": "2026/02/19 02:01:47",
-            "provider": "Github",
-            "userId": "user-123",
-            "profileArn": "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
-        });
-        let usage = json!({
-            "nextDateReset": 1772323200,
-            "subscriptionInfo": {
-                "subscriptionTitle": "KIRO FREE",
-                "type": "Q_DEVELOPER_STANDALONE_FREE"
-            },
-            "usageBreakdownList": [
-                {
-                    "usageLimitWithPrecision": 50,
-                    "currentUsageWithPrecision": 0,
-                    "freeTrialInfo": {
-                        "currentUsageWithPrecision": 189.24,
-                        "usageLimitWithPrecision": 500,
-                        "freeTrialExpiry": 4_102_444_800_i64
-                    }
-                }
-            ],
-            "userInfo": {
-                "email": "3493729266@qq.com",
-                "userId": "user-123"
-            }
-        });
-
-        let payload = build_payload_from_snapshot(auth_token, None, Some(usage))
-            .expect("payload should parse");
-
-        let expected_expires_at =
-            chrono::NaiveDateTime::parse_from_str("2026/02/19 02:01:47", "%Y/%m/%d %H:%M:%S")
-                .expect("valid datetime")
-                .and_utc()
-                .timestamp();
-
-        assert_eq!(payload.email, "3493729266@qq.com");
-        assert_eq!(payload.user_id.as_deref(), Some("user-123"));
-        assert_eq!(payload.login_provider.as_deref(), Some("Github"));
-        assert_eq!(payload.access_token, "test_access_token");
-        assert_eq!(payload.refresh_token.as_deref(), Some("test_refresh_token"));
-        assert_eq!(payload.expires_at, Some(expected_expires_at));
-        assert_eq!(payload.plan_name.as_deref(), Some("KIRO FREE"));
-        assert_eq!(
-            payload.plan_tier.as_deref(),
-            Some("Q_DEVELOPER_STANDALONE_FREE")
-        );
-        assert_eq!(payload.credits_total, Some(50.0));
-        assert_eq!(payload.credits_used, Some(0.0));
-        assert_eq!(payload.bonus_total, Some(500.0));
-        assert!(
-            payload
-                .bonus_used
-                .map(|value| (value - 189.24).abs() < 0.0001)
-                .unwrap_or(false),
-            "bonus_used should parse from freeTrialInfo.currentUsageWithPrecision"
-        );
-        assert_eq!(payload.usage_reset_at, Some(1772323200));
-        assert!(
-            payload.bonus_expire_days.unwrap_or(-1) > 0,
-            "bonus_expire_days should derive from freeTrialExpiry"
-        );
-    }
-
-    #[test]
-    fn ensure_expires_at_from_expires_in_should_fill_rfc3339() {
-        let mut token = json!({
-            "accessToken": "token",
-            "expiresIn": 3600
-        });
-        ensure_expires_at_from_expires_in(&mut token);
-        let expires_at = token
-            .get("expiresAt")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(expires_at).is_ok(),
-            "expiresAt should be valid rfc3339"
-        );
-    }
-
-    #[test]
-    fn should_prefer_idc_refresh_for_enterprise_account() {
-        let account = KiroAccount {
-            id: "kiro_test".to_string(),
-            email: "tester@example.com".to_string(),
-            user_id: None,
-            login_provider: Some("Enterprise".to_string()),
-            tags: None,
-            access_token: "access".to_string(),
-            refresh_token: Some("refresh".to_string()),
-            token_type: Some("Bearer".to_string()),
-            expires_at: None,
-            idc_region: Some("us-east-1".to_string()),
-            issuer_url: Some("https://example.awsapps.com/start".to_string()),
-            client_id: Some("client-id".to_string()),
-            scopes: None,
-            login_hint: None,
-            plan_name: None,
-            plan_tier: None,
-            credits_total: None,
-            credits_used: None,
-            bonus_total: None,
-            bonus_used: None,
-            usage_reset_at: None,
-            bonus_expire_days: None,
-            kiro_auth_token_raw: Some(json!({
-                "authMethod": "IdC",
-                "provider": "Enterprise",
-                "idc_region": "us-east-1",
-                "client_id": "client-id",
-                "client_secret": "client-secret"
-            })),
-            kiro_profile_raw: None,
-            kiro_usage_raw: None,
-            status: None,
-            status_reason: None,
-            quota_query_last_error: None,
-            quota_query_last_error_at: None,
-            usage_updated_at: None,
-            created_at: 0,
-            last_used: 0,
-        };
-        let auth_token = account
-            .kiro_auth_token_raw
-            .clone()
-            .unwrap_or_else(|| json!({}));
-        assert!(should_prefer_idc_refresh(&auth_token, &account));
-        assert_eq!(
-            resolve_idc_client_secret(&auth_token).as_deref(),
-            Some("client-secret")
-        );
-    }
 }

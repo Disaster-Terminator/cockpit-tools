@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import {
+  CodexInstanceModelRouting,
   InstanceDefaults,
   InstanceInitMode,
   InstanceLaunchMode,
@@ -21,9 +22,11 @@ export type InstanceStoreState = {
     workingDir?: string | null;
     extraArgs?: string;
     bindAccountId?: string | null;
+    modelRouting?: CodexInstanceModelRouting | null;
     launchMode?: InstanceLaunchMode;
     appSpeed?: CodexAppSpeed;
     copySourceInstanceId: string;
+    copyTimeoutSeconds?: number;
     initMode?: InstanceInitMode;
   }) => Promise<InstanceProfile>;
   updateInstance: (payload: {
@@ -32,9 +35,12 @@ export type InstanceStoreState = {
     workingDir?: string | null;
     extraArgs?: string;
     bindAccountId?: string | null;
+    modelRouting?: CodexInstanceModelRouting | null;
     followLocalAccount?: boolean;
     launchMode?: InstanceLaunchMode;
     appSpeed?: CodexAppSpeed;
+    autoSyncThreads?: boolean;
+    deferBindAccountApplication?: boolean;
   }) => Promise<InstanceProfile>;
   deleteInstance: (instanceId: string) => Promise<void>;
   startInstance: (instanceId: string) => Promise<InstanceProfile>;
@@ -52,9 +58,11 @@ type InstanceService = {
     workingDir?: string | null;
     extraArgs?: string;
     bindAccountId?: string | null;
+    modelRouting?: CodexInstanceModelRouting | null;
     launchMode?: InstanceLaunchMode;
     appSpeed?: CodexAppSpeed;
     copySourceInstanceId: string;
+    copyTimeoutSeconds?: number;
     initMode?: InstanceInitMode;
   }) => Promise<InstanceProfile>;
   updateInstance: (payload: {
@@ -63,9 +71,12 @@ type InstanceService = {
     workingDir?: string | null;
     extraArgs?: string;
     bindAccountId?: string | null;
+    modelRouting?: CodexInstanceModelRouting | null;
     followLocalAccount?: boolean;
     launchMode?: InstanceLaunchMode;
     appSpeed?: CodexAppSpeed;
+    autoSyncThreads?: boolean;
+    deferBindAccountApplication?: boolean;
   }) => Promise<InstanceProfile>;
   deleteInstance: (instanceId: string) => Promise<void>;
   startInstance: (instanceId: string) => Promise<InstanceProfile>;
@@ -81,11 +92,13 @@ export function createInstanceStore(
   const loadCachedInstances = () => {
     try {
       const raw = localStorage.getItem(cacheKey);
-      if (!raw) return [];
+      if (!raw) return { instances: [], loaded: false };
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as InstanceProfile[]) : [];
+      return Array.isArray(parsed)
+        ? { instances: parsed as InstanceProfile[], loaded: true }
+        : { instances: [], loaded: false };
     } catch {
-      return [];
+      return { instances: [], loaded: false };
     }
   };
 
@@ -97,16 +110,24 @@ export function createInstanceStore(
     }
   };
 
+  const cachedInstances = loadCachedInstances();
+  let hasLoadedInstances = cachedInstances.loaded;
+
   return create<InstanceStoreState>((set, get) => ({
-    instances: loadCachedInstances(),
+    instances: cachedInstances.instances,
     defaults: null,
     loading: false,
     error: null,
 
     fetchInstances: async () => {
-      set({ loading: true, error: null });
+      const showInitialLoading =
+        !hasLoadedInstances && get().instances.length === 0;
+      set(
+        showInitialLoading ? { loading: true, error: null } : { error: null },
+      );
       try {
         const instances = await service.listInstances();
+        hasLoadedInstances = true;
         set({ instances, loading: false });
         persistInstancesCache(instances);
       } catch (e) {
@@ -118,6 +139,7 @@ export function createInstanceStore(
       set({ error: null });
       try {
         const instances = await service.listInstances();
+        hasLoadedInstances = true;
         set({ instances });
         persistInstancesCache(instances);
         return instances;
@@ -144,7 +166,18 @@ export function createInstanceStore(
 
     updateInstance: async (payload) => {
       const instance = await service.updateInstance(payload);
-      await get().fetchInstances();
+      if (payload.deferBindAccountApplication) {
+        set((state) => ({
+          instances: state.instances.some((item) => item.id === instance.id)
+            ? state.instances.map((item) =>
+                item.id === instance.id ? instance : item,
+              )
+            : [...state.instances, instance],
+        }));
+        persistInstancesCache(get().instances);
+      } else {
+        await get().fetchInstances();
+      }
       return instance;
     },
 
@@ -154,8 +187,23 @@ export function createInstanceStore(
     },
 
     startInstance: async (instanceId) => {
+      const flowStartedAt = performance.now();
+      console.info("[Instance Start][Store] startInstance started", {
+        instanceId,
+      });
       const instance = await service.startInstance(instanceId);
+      console.info("[Instance Start][Store] service.startInstance finished", {
+        instanceId,
+        elapsedMs: Math.round(performance.now() - flowStartedAt),
+      });
       await get().fetchInstances();
+      console.info(
+        "[Instance Start][Store] fetchInstances after start finished",
+        {
+          instanceId,
+          elapsedMs: Math.round(performance.now() - flowStartedAt),
+        },
+      );
       return instance;
     },
 

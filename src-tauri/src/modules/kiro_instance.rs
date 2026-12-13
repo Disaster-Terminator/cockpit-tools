@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 #[cfg(not(target_os = "macos"))]
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 use uuid::Uuid;
@@ -85,27 +86,7 @@ pub fn get_default_kiro_user_data_dir() -> Result<PathBuf, String> {
 }
 
 pub fn get_default_instances_root_dir() -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/kiro"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let appdata =
-            std::env::var("APPDATA").map_err(|_| "无法获取 APPDATA 环境变量".to_string())?;
-        return Ok(PathBuf::from(appdata).join(".antigravity_cockpit\\instances\\kiro"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-        return Ok(home.join(".antigravity_cockpit/instances/kiro"));
-    }
-
-    #[allow(unreachable_code)]
-    Err("Kiro 多开实例仅支持 macOS、Windows 和 Linux".to_string())
+    crate::modules::data_paths::managed_instances_root_dir("kiro")
 }
 
 pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
@@ -118,6 +99,9 @@ pub fn get_instance_defaults() -> Result<InstanceDefaults, String> {
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
+    let directory_preexisted = std::path::Path::new(params.user_data_dir.trim()).exists();
+    let creation_mode = params.init_mode.clone().unwrap_or_else(|| "copy".to_string());
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = KIRO_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -201,11 +185,8 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
+        model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
         created_at: Utc::now().timestamp_millis(),
@@ -213,6 +194,9 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         last_pid: None,
     };
 
+    crate::modules::instance_directory_ownership::record_creation(
+        std::path::Path::new(&instance.user_data_dir), &instance.id, &creation_mode, directory_preexisted,
+    )?;
     store.instances.push(instance.clone());
     save_instance_store(&store)?;
     Ok(instance)
@@ -258,6 +242,7 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = KIRO_INSTANCE_STORE_LOCK
         .lock()
         .map_err(|_| "无法获取实例锁")?;
@@ -550,7 +535,7 @@ fn format_command_preview(command: &Command) -> String {
     modules::process::summarize_text_for_process_log(&preview, 600)
 }
 
-fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<u32> {
     let preview = format_command_preview(cmd);
     if command_trace_enabled() {
         modules::logger::log_info(&format!("[CmdTrace][Kiro] EXEC {}", preview));
@@ -573,7 +558,7 @@ fn spawn_command_with_trace(cmd: &mut Command) -> std::io::Result<std::process::
             )),
         }
     }
-    result
+    result.map(modules::process::background_child_pid)
 }
 
 fn collect_running_process_exe_by_pid() -> HashMap<u32, String> {
@@ -875,6 +860,8 @@ fn focus_window_by_pid(pid: u32) -> Result<(), String> {
 fn focus_window_by_pid(pid: u32) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
+    let _spawn_guard = crate::modules::app_lifecycle::acquire_process_spawn_guard("PowerShell")
+        .map_err(|error| error.to_string())?;
     let command = format!(
         r#"$targetPid={pid};$h=[IntPtr]::Zero;for($i=0;$i -lt 20;$i++){{$p=Get-Process -Id $targetPid -ErrorAction Stop;$h=$p.MainWindowHandle;if ($h -ne 0) {{ break }};Start-Sleep -Milliseconds 150}};if ($h -eq 0) {{ throw 'MAIN_WINDOW_HANDLE_EMPTY' }};Add-Type @'
 using System;
@@ -923,11 +910,11 @@ pub fn focus_kiro_instance(
 }
 
 fn normalize_custom_path(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    let normalized = modules::process::normalize_windows_user_facing_path(value);
+    if normalized.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(normalized)
     }
 }
 
@@ -1079,27 +1066,34 @@ fn path_looks_like_kiro(path: &Path) -> bool {
 fn normalize_kiro_path_for_config(path: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
-        return normalize_macos_app_root(path)
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        return normalize_macos_app_root(path).unwrap_or_else(|| {
+            modules::process::normalize_windows_user_facing_path(&path.to_string_lossy())
+        });
     }
     #[cfg(not(target_os = "macos"))]
     {
-        path.to_string_lossy().to_string()
+        modules::process::normalize_windows_user_facing_path(&path.to_string_lossy())
     }
 }
 
 pub fn detect_and_save_kiro_launch_path(force: bool) -> Option<String> {
     let current = modules::config::get_user_config();
-    if !force && normalize_custom_path(&current.kiro_app_path).is_some() {
-        return Some(current.kiro_app_path);
+    if !force {
+        if let Some(configured) = normalize_custom_path(&current.kiro_app_path) {
+            return Some(configured);
+        }
     }
 
     let detected = detect_kiro_exec_path()?;
     let normalized = normalize_kiro_path_for_config(&detected);
     if current.kiro_app_path != normalized {
-        let mut next = current.clone();
-        next.kiro_app_path = normalized.clone();
-        if let Err(err) = modules::config::save_user_config(&next) {
+        let path = normalized.clone();
+        if let Err(err) = modules::config::patch_user_config(move |config| {
+            if force || normalize_custom_path(&config.kiro_app_path).is_none() {
+                config.kiro_app_path = path;
+            }
+            Ok(())
+        }) {
             modules::logger::log_warn(&format!("保存 Kiro 启动路径失败（已忽略）: {}", err));
         }
     }
@@ -1148,7 +1142,7 @@ fn spawn_kiro_windows(
     use std::os::windows::process::CommandExt;
 
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "kiro");
     cmd.creation_flags(0x08000000);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1164,8 +1158,7 @@ fn spawn_kiro_windows(
             cmd.arg(arg.trim());
         }
     }
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))
 }
 
 #[cfg(target_os = "macos")]
@@ -1180,7 +1173,7 @@ fn spawn_kiro_macos_open(
 
     let mut cmd = Command::new("open");
     sanitize_macos_gui_launch_env(&mut cmd);
-    crate::modules::process::append_managed_proxy_env_to_open_args(&mut cmd);
+    crate::modules::process::append_platform_proxy_env_to_open_args(&mut cmd, "kiro");
     cmd.arg("-n").arg("-a").arg(&app_root);
     cmd.arg("--args");
     cmd.arg("--user-data-dir").arg(target);
@@ -1195,7 +1188,7 @@ fn spawn_kiro_macos_open(
         }
     }
 
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
+    let pid = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
     modules::logger::log_info("Kiro 启动命令已发送（open -n -a）");
     let probe_started = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(6);
@@ -1207,9 +1200,9 @@ fn spawn_kiro_macos_open(
     }
     modules::logger::log_warn(&format!(
         "[Kiro Start] 启动后 6s 内未匹配到实例 PID，回退 open pid={}",
-        child.id()
+        pid
     ));
-    Ok(child.id())
+    Ok(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1220,7 +1213,7 @@ fn spawn_kiro_unix(
     use_new_window: bool,
 ) -> Result<u32, String> {
     let mut cmd = Command::new(launch_path);
-    crate::modules::process::apply_managed_proxy_env_to_command(&mut cmd);
+    crate::modules::process::apply_platform_proxy_env_to_command(&mut cmd, "kiro");
     sanitize_macos_gui_launch_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1236,8 +1229,7 @@ fn spawn_kiro_unix(
             cmd.arg(arg.trim());
         }
     }
-    let child = spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))?;
-    Ok(child.id())
+    spawn_command_with_trace(&mut cmd).map_err(|e| format!("启动 Kiro 失败: {}", e))
 }
 
 pub fn start_kiro_with_args_with_new_window(
@@ -1250,6 +1242,8 @@ pub fn start_kiro_with_args_with_new_window(
         return Err("实例目录为空，无法启动".to_string());
     }
     let launch_path = resolve_kiro_launch_path()?;
+    let proxy_args = crate::modules::process::platform_electron_launch_args(extra_args, "kiro");
+    let extra_args = proxy_args.as_slice();
 
     #[cfg(target_os = "windows")]
     {
@@ -1269,7 +1263,7 @@ pub fn start_kiro_with_args_with_new_window(
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (target, extra_args, use_new_window);
-        Err("Kiro 多开实例仅支持 macOS、Windows 和 Linux".to_string())
+        Err("Kiro 应用多开仅支持 macOS、Windows 和 Linux".to_string())
     }
 }
 
@@ -1489,6 +1483,43 @@ fn account_expires_at_iso(account: &KiroAccount) -> Option<String> {
     chrono::DateTime::from_timestamp(expires_at, 0).map(|dt| dt.to_rfc3339())
 }
 
+fn compute_idc_client_id_hash(start_url: &str) -> String {
+    let digest = Sha1::digest(start_url.as_bytes());
+    digest.iter().map(|value| format!("{value:02x}")).collect()
+}
+
+fn resolve_idc_registration_value(
+    auth_token: &Value,
+    client_id_hash: &str,
+) -> Result<Value, String> {
+    if let Some(registration) = auth_token
+        .get("clientRegistration")
+        .or_else(|| auth_token.get("client_registration"))
+        .filter(|value| value.is_object())
+    {
+        return Ok(registration.clone());
+    }
+
+    let cache_dir = kiro_account::get_default_kiro_auth_token_path()?
+        .parent()
+        .ok_or_else(|| "Kiro 授权缓存目录无效".to_string())?
+        .to_path_buf();
+    let mut token_for_lookup = auth_token.clone();
+    if let Some(object) = token_for_lookup.as_object_mut() {
+        object.insert(
+            "clientIdHash".to_string(),
+            Value::String(client_id_hash.to_string()),
+        );
+    }
+    kiro_account::read_idc_client_registration_from_cache_dir(&token_for_lookup, &cache_dir)?
+        .ok_or_else(|| {
+            format!(
+                "Kiro IdC 客户端注册信息缺失，无法写入 {}.json",
+                client_id_hash
+            )
+        })
+}
+
 fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
     let token_path = kiro_account::get_default_kiro_auth_token_path()?;
     if let Some(parent) = token_path.parent() {
@@ -1504,12 +1535,32 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
     if !raw.is_object() {
         raw = json!({});
     }
+    let raw_before_injection = raw.clone();
     let obj = raw
         .as_object_mut()
         .ok_or_else(|| "Kiro 授权快照结构异常".to_string())?;
     let provider = account_provider(account);
     let auth_method = account_auth_method(account, provider.as_deref());
     let profile_arn = account_profile_arn(account);
+    let is_idc = auth_method
+        .as_deref()
+        .map(|value| value.eq_ignore_ascii_case("idc"))
+        .unwrap_or(false)
+        || provider.as_deref().map(is_idc_provider).unwrap_or(false);
+    let idc_client_id_hash = if is_idc {
+        pick_string_by_paths(
+            Some(&raw_before_injection),
+            &[&["clientIdHash"], &["client_id_hash"]],
+        )
+        .or_else(|| {
+            account
+                .issuer_url
+                .as_deref()
+                .map(compute_idc_client_id_hash)
+        })
+    } else {
+        None
+    };
     obj.insert(
         "accessToken".to_string(),
         Value::String(account.access_token.clone()),
@@ -1570,6 +1621,13 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
         obj.insert("client_id".to_string(), Value::String(value.to_string()));
         obj.insert("clientId".to_string(), Value::String(value.to_string()));
     }
+    if let Some(value) = idc_client_id_hash.as_ref() {
+        obj.insert("clientIdHash".to_string(), Value::String(value.clone()));
+        obj.remove("clientRegistration");
+        obj.remove("client_registration");
+        obj.remove("clientSecret");
+        obj.remove("client_secret");
+    }
     if let Some(value) = account
         .scopes
         .as_ref()
@@ -1603,7 +1661,38 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
 
     let content =
         serde_json::to_string_pretty(&raw).map_err(|e| format!("序列化本地 token 失败: {}", e))?;
-    fs::write(&token_path, content)
+
+    if is_idc {
+        let client_id_hash = idc_client_id_hash
+            .as_deref()
+            .filter(|value| {
+                value.len() == 40
+                    && value
+                        .chars()
+                        .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+            })
+            .ok_or_else(|| "Kiro IdC clientIdHash 格式无效，无法写入客户端注册文件".to_string())?;
+        let registration = resolve_idc_registration_value(&raw_before_injection, client_id_hash)?;
+        let registration_content = serde_json::to_string_pretty(&registration)
+            .map_err(|e| format!("序列化 Kiro IdC 客户端注册信息失败: {}", e))?;
+        let registration_path = token_path
+            .parent()
+            .ok_or_else(|| "Kiro 授权缓存目录无效".to_string())?
+            .join(format!("{}.json", client_id_hash));
+        crate::modules::atomic_write::write_string_atomic(
+            &registration_path,
+            &registration_content,
+        )
+        .map_err(|e| {
+            format!(
+                "写入 Kiro IdC 客户端注册文件失败({}): {}",
+                registration_path.display(),
+                e
+            )
+        })?;
+    }
+
+    crate::modules::atomic_write::write_string_atomic(&token_path, &content)
         .map_err(|e| format!("写入本地 token 文件失败({}): {}", token_path.display(), e))
 }
 

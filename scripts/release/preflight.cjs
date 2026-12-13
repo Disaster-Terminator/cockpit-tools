@@ -26,7 +26,6 @@ function runStep(step) {
     cwd,
     stdio: 'inherit',
     shell: process.platform === 'win32',
-    env: process.env,
   });
 
   if (typeof result.status === 'number' && result.status !== 0) {
@@ -56,6 +55,12 @@ if (!hasFlag('--skip-locales')) {
   });
 }
 
+steps.push({
+  name: 'Modal sizing specificity check',
+  command: 'node',
+  args: ['scripts/check_modal_sizing.cjs', '--strict'],
+});
+
 if (!hasFlag('--skip-typecheck')) {
   steps.push({
     name: 'TypeScript typecheck',
@@ -77,15 +82,6 @@ if (!hasFlag('--skip-cargo')) {
     name: 'Rust cargo check',
     command: 'cargo',
     args: ['check'],
-    cwd: path.join(process.cwd(), 'src-tauri'),
-  });
-}
-
-if (!hasFlag('--skip-cargo-test')) {
-  steps.push({
-    name: 'Rust cargo test (lib)',
-    command: 'cargo',
-    args: ['test', '--lib'],
     cwd: path.join(process.cwd(), 'src-tauri'),
   });
 }

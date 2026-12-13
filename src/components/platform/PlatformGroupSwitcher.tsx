@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { containsWithScrollbar } from '../../utils/scrollbarContainment';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Pencil } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { PLATFORM_PAGE_MAP, PlatformId } from '../../types/platform';
+import { PLATFORM_PAGE_MAP, type PlatformId } from '../../types/platform';
+import type { Page } from '../../types/navigation';
 import { renderPlatformIcon } from '../../utils/platformMeta';
+import { isReducedMotionEnabled } from '../../utils/reducedMotion';
 
 export interface PlatformGroupSwitcherOption {
   platformId: PlatformId;
@@ -15,6 +18,14 @@ interface PlatformGroupSwitcherProps {
   currentLabel: string;
   options: PlatformGroupSwitcherOption[];
   currentGroupId?: string | null;
+  activePlatformId?: PlatformId | null;
+  extraOptions?: Array<{
+    id: string;
+    label: string;
+    page: Page;
+    icon?: ReactNode;
+    active?: boolean;
+  }>;
 }
 
 export function PlatformGroupSwitcher({
@@ -22,13 +33,15 @@ export function PlatformGroupSwitcher({
   currentLabel,
   options,
   currentGroupId = null,
+  activePlatformId = currentPlatformId,
+  extraOptions = [],
 }: PlatformGroupSwitcherProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
-  const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0 });
+  const [dropdownPosition, setDropdownPosition] = useState<{ top: number; left: number } | null>(null);
 
   const updateDropdownPosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -53,7 +66,7 @@ export function PlatformGroupSwitcher({
 
     const handleMouseDown = (event: MouseEvent) => {
       const target = event.target as Node;
-      if (containerRef.current?.contains(target) || dropdownRef.current?.contains(target)) {
+      if (containsWithScrollbar(containerRef.current, target) || containsWithScrollbar(dropdownRef.current, target)) {
         return;
       }
       setOpen(false);
@@ -75,24 +88,32 @@ export function PlatformGroupSwitcher({
 
   useEffect(() => {
     if (!open) {
+      setDropdownPosition(null);
       return;
     }
 
     updateDropdownPosition();
     const raf = window.requestAnimationFrame(updateDropdownPosition);
-    const handleViewportChange = () => updateDropdownPosition();
-    window.addEventListener('resize', handleViewportChange);
-    window.addEventListener('scroll', handleViewportChange, true);
+    const handleResize = () => updateDropdownPosition();
+    const handleScroll = () => {
+      if (isReducedMotionEnabled()) {
+        setOpen(false);
+        return;
+      }
+      updateDropdownPosition();
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.cancelAnimationFrame(raf);
-      window.removeEventListener('resize', handleViewportChange);
-      window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('scroll', handleScroll, true);
     };
   }, [open, updateDropdownPosition]);
 
   const handleSwitchPlatform = (nextPlatform: PlatformId) => {
     setOpen(false);
-    if (nextPlatform === currentPlatformId) {
+    if (nextPlatform === activePlatformId) {
       return;
     }
 
@@ -109,13 +130,28 @@ export function PlatformGroupSwitcher({
     );
   };
 
+  const handleSwitchPage = (page: Page) => {
+    setOpen(false);
+    window.dispatchEvent(new CustomEvent('app-request-navigate', { detail: page }));
+  };
+
+  const handleTriggerClick = () => {
+    setOpen((currentlyOpen) => {
+      const openNext = !currentlyOpen;
+      if (openNext) {
+        updateDropdownPosition();
+      }
+      return openNext;
+    });
+  };
+
   return (
     <div className="platform-group-switcher" ref={containerRef}>
       <button
         type="button"
         className={`platform-group-switcher-trigger ${open ? 'is-open' : ''}`}
         ref={triggerRef}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={handleTriggerClick}
         aria-label={t('platformLayout.groupSwitchLabel', '切换同组平台')}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -128,6 +164,7 @@ export function PlatformGroupSwitcher({
       </button>
 
       {open &&
+        dropdownPosition &&
         createPortal(
           <div
             className="platform-group-switcher-dropdown"
@@ -139,7 +176,7 @@ export function PlatformGroupSwitcher({
             }}
           >
             {options.map((item) => {
-              const activeItem = item.platformId === currentPlatformId;
+              const activeItem = activePlatformId === item.platformId;
               return (
                 <button
                   key={`switch-${item.platformId}`}
@@ -159,6 +196,25 @@ export function PlatformGroupSwitcher({
                 </button>
               );
             })}
+
+            {extraOptions.map((item) => (
+              <button
+                key={`switch-page-${item.id}`}
+                type="button"
+                className={`platform-group-switcher-option ${item.active ? 'is-active' : ''}`}
+                role="option"
+                aria-selected={item.active === true}
+                onClick={() => handleSwitchPage(item.page)}
+              >
+                <span className="platform-group-switcher-option-icon">
+                  {item.icon ?? renderPlatformIcon(currentPlatformId, 18)}
+                </span>
+                <span className="platform-group-switcher-option-label">{item.label}</span>
+                <span className="platform-group-switcher-option-check">
+                  {item.active ? <Check size={16} /> : null}
+                </span>
+              </button>
+            ))}
 
             <div className="platform-group-switcher-divider" />
 

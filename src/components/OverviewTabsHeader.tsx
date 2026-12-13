@@ -1,17 +1,16 @@
 import { ReactNode, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlarmClock, Fingerprint, Layers, ShieldCheck } from 'lucide-react';
+import { AlarmClock, BarChart3, Layers, ShieldCheck } from 'lucide-react';
 import { Page } from '../types/navigation';
-import { RobotIcon } from './icons/RobotIcon';
 import { ManualHelpIconButton } from './ManualHelpIconButton';
-import { TopCenterPromoBanner } from './TopCenterPromoBanner';
+import { AntigravityInstalledVersionBadge } from './AntigravityInstalledVersionBadge';
 import { PlatformId } from '../types/platform';
 import {
   findGroupByPlatform,
   resolveGroupChildName,
   usePlatformLayoutStore,
 } from '../stores/usePlatformLayoutStore';
-import { getPlatformLabel } from '../utils/platformMeta';
+import { getPlatformLabel, renderPlatformIcon } from '../utils/platformMeta';
 import { PlatformGroupSwitcher } from './platform/PlatformGroupSwitcher';
 
 interface OverviewTabsHeaderProps {
@@ -68,17 +67,17 @@ export function OverviewTabsHeader({
     {
       key: 'overview',
       label: t('overview.title'),
-      icon: <RobotIcon className="tab-icon" />,
+      icon: <span className="tab-icon">{renderPlatformIcon(currentPlatformId, 16)}</span>,
+    },
+    {
+      key: 'antigravity-usage',
+      label: t('antigravityTokenUsage.tab', 'Session Usage'),
+      icon: <BarChart3 className="tab-icon" />,
     },
     {
       key: 'instances',
-      label: t('instances.title', '多开实例'),
+      label: t('instances.title', '应用多开'),
       icon: <Layers className="tab-icon" />,
-    },
-    {
-      key: 'fingerprints',
-      label: t('fingerprints.title'),
-      icon: <Fingerprint className="tab-icon" />,
     },
     {
       key: 'wakeup',
@@ -97,12 +96,13 @@ export function OverviewTabsHeader({
       <div className="page-top-strip">
         <div className="page-top-strip-left">
           <span className="page-top-strip-label">
-            {t('settings.general.account', '账号')}
+            {t('settings.general.accountManagement', 'Account')}
           </span>
           <ManualHelpIconButton className="platform-header-help" onClick={onOpenManual} />
         </div>
-        <TopCenterPromoBanner />
-        <div className="page-top-strip-right-placeholder" aria-hidden="true" />
+        <div className="page-top-strip-right">
+          <AntigravityInstalledVersionBadge />
+        </div>
       </div>
       <div className="page-tabs-row page-tabs-center page-tabs-row-with-leading">
         <div className="page-tabs-leading">
@@ -118,6 +118,9 @@ export function OverviewTabsHeader({
             <button
               key={tab.key}
               className={`filter-tab${active === tab.key ? ' active' : ''}`}
+              title={tab.label}
+              aria-label={tab.label}
+              aria-current={active === tab.key ? 'page' : undefined}
               onClick={() => onNavigate?.(tab.key)}
             >
               {tab.icon}

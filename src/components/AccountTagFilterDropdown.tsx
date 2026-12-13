@@ -1,13 +1,16 @@
+import { containsWithScrollbar } from '../utils/scrollbarContainment';
 import { useEffect, useRef, useState } from 'react'
 import { Tag, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useDropdownPanelPlacement } from '../hooks/useDropdownPanelPlacement'
+import { useEscCloseTopmost } from '../hooks/useEscClose'
 import './AccountFilterDropdown.css'
 
 interface AccountTagFilterDropdownProps {
   availableTags: string[]
   selectedTags: string[]
   onToggleTag: (tag: string) => void
+  onSelectAll?: () => void
   onClear: () => void
   onDeleteTag?: (tag: string) => void
   groupByTag?: boolean
@@ -18,6 +21,7 @@ export function AccountTagFilterDropdown({
   availableTags,
   selectedTags,
   onToggleTag,
+  onSelectAll,
   onClear,
   onDeleteTag,
   groupByTag = false,
@@ -26,6 +30,11 @@ export function AccountTagFilterDropdown({
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  useEscCloseTopmost(open, () => {
+    setOpen(false)
+    triggerRef.current?.focus()
+  }, rootRef)
   const { panelPlacement, panelRef, scrollContainerStyle } = useDropdownPanelPlacement(
     rootRef,
     open,
@@ -37,20 +46,40 @@ export function AccountTagFilterDropdown({
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null
       if (!target) return
-      if (rootRef.current?.contains(target)) return
+      if (containsWithScrollbar(rootRef.current, target)) return
       setOpen(false)
     }
-    document.addEventListener('mousedown', handlePointerDown)
-    return () => document.removeEventListener('mousedown', handlePointerDown)
+    // 延迟绑定，避免与打开触发器的同一次点击立刻关闭
+    const timer = window.setTimeout(() => {
+      document.addEventListener('mousedown', handlePointerDown)
+    }, 0)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('mousedown', handlePointerDown)
+    }
   }, [open])
 
+  const restoreFocusFrom = (button: HTMLButtonElement) => {
+    if (document.activeElement === button) triggerRef.current?.focus()
+  }
+
   return (
-    <div className="tag-filter account-filter-surface" ref={rootRef}>
+    <div
+      className="tag-filter account-filter-surface"
+      ref={rootRef}
+      onBlur={(event) => {
+        if (open && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+          setOpen(false)
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         className={`tag-filter-btn ${selectedTags.length > 0 ? 'active' : ''}`}
         onClick={() => setOpen((prev) => !prev)}
         aria-label={t('accounts.filterTags', '标签筛选')}
+        aria-expanded={open}
       >
         <Tag size={14} />
         {selectedTags.length > 0
@@ -87,6 +116,7 @@ export function AccountTagFilterDropdown({
                         event.preventDefault()
                         event.stopPropagation()
                         onDeleteTag(tag)
+                        restoreFocusFrom(event.currentTarget)
                       }}
                       aria-label={t('accounts.deleteTagAria', {
                         tag,
@@ -113,10 +143,42 @@ export function AccountTagFilterDropdown({
               </label>
             </>
           )}
-          {selectedTags.length > 0 && (
-            <button type="button" className="tag-filter-clear" onClick={onClear}>
-              {t('accounts.clearFilter', '清空筛选')}
-            </button>
+          {(availableTags.length > 0 || selectedTags.length > 0) && (
+            <div className="tag-filter-actions">
+              {availableTags.length > 0 && (
+                <button
+                  type="button"
+                  className="tag-filter-action-btn"
+                  disabled={availableTags.every((tag) => selectedTags.includes(tag))}
+                  onClick={(event) => {
+                    if (onSelectAll) {
+                      onSelectAll()
+                    } else {
+                      availableTags.forEach((tag) => {
+                        if (!selectedTags.includes(tag)) {
+                          onToggleTag(tag)
+                        }
+                      })
+                    }
+                    restoreFocusFrom(event.currentTarget)
+                  }}
+                >
+                  {t('common.selectAll', '全选')}
+                </button>
+              )}
+              {selectedTags.length > 0 && (
+                <button
+                  type="button"
+                  className="tag-filter-clear"
+                  onClick={(event) => {
+                    onClear()
+                    restoreFocusFrom(event.currentTarget)
+                  }}
+                >
+                  {t('accounts.clearFilter', '清空筛选')}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

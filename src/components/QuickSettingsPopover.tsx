@@ -1,9 +1,40 @@
+import { AntigravityAutoSwitchFamilySettings } from './AntigravityAutoSwitchFamilySettings';
+import { GeminiDesktopSettingsPanel } from './gemini/GeminiDesktopSettingsPanel';
+import { isPlatformAvailable } from '../types/platform';
+import { QoderLaunchPathFields } from './QoderCnLaunchDialog';
+import { PlatformLaunchPathField } from './PlatformLaunchPathField';
+import { T3codeNativeSettingsPanel } from './t3code/T3codeNativeSettings';
+import { OrcaNativeSettingsPanel } from './orca/OrcaNativeSettings';
+import { CodexAppEnhancementSettings } from './codex/CodexAppEnhancementSettings';
+import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
+import { CodexRefreshPlanScopeControl } from './CodexRefreshPlanScopeControl';
+import { CodexRequestPayloadSetting } from './codex/CodexRequestPayloadSetting';
+import { CodexQuotaRecoverySettings } from './codex/CodexQuotaRecoverySettings';
+import { CodexQuotaHistorySettings } from './codex/CodexQuotaHistorySettings';
+import { CodexProxyDirectHosts } from './codex/CodexProxyDirectHosts';
+import { getPlatformProxyId, PlatformProxySettings } from './PlatformProxySettings';
+import { SingleSelectDropdown } from './SingleSelectDropdown';
+import { AntigravityCommonSettingsVisibility, AntigravityDesktopSettingsFields, readAntigravityDesktopSettings, type AntigravityDesktopSettings } from './antigravity/AntigravityDesktopSettings';
+import { AntigravitySshSyncSettingsControl } from './antigravity/AntigravitySshSyncSettingsControl';
+import { MenuBarLeftClickSetting } from './MenuBarLeftClickSetting';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
-import { open } from '@tauri-apps/plugin-dialog';
+import { confirm as confirmDialog, open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
-import { Settings, RefreshCw, FolderOpen, Zap, X } from 'lucide-react';
+import {
+  Settings,
+  RefreshCw,
+  FolderOpen,
+  Gauge,
+  Terminal,
+  Zap,
+  X,
+  Wallet,
+} from 'lucide-react';
+import { useEscClose } from '../hooks/useEscClose';
+import { AntigravityClientTabs } from './AntigravityClientIcon';
+import { antigravityAppPathTarget, DEFAULT_ANTIGRAVITY_RUNTIME_TARGET, type AntigravityRuntimeTarget } from '../utils/antigravityRuntimeTarget';
 import * as accountService from '../services/accountService';
 import * as codexService from '../services/codexService';
 import { getAccountGroups, type AccountGroup } from '../services/accountGroupService';
@@ -20,10 +51,16 @@ import {
   buildAccountTierCounts,
   buildAccountTierFilterOptions,
 } from '../utils/accountFilters';
-import { getSubscriptionTier } from '../utils/account';
+import { getAntigravityTierBadge, getSubscriptionTier } from '../utils/account';
+import { CodexAccountPlanBadge } from './codex/CodexAccountPlanBadge';
 import {
+  getCodexPlanBadgeStyle,
+  isCodexAdditionalQuotaVisibleByDefault,
   isCodexCodeReviewQuotaVisibleByDefault,
+  persistCodexAdditionalQuotaVisible,
   persistCodexCodeReviewQuotaVisible,
+  persistCodexPlanBadgeStyle,
+  type CodexPlanBadgeStyle,
 } from '../utils/codexPreferences';
 import {
   FEATURE_UNLOCK_CHANGED_EVENT,
@@ -34,53 +71,112 @@ import {
   buildDefaultCurrentAccountRefreshMinutesMap,
   type CurrentAccountRefreshMinutesMap,
   type CurrentAccountRefreshPlatform,
+  CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT,
   loadCurrentAccountRefreshMinutesMap,
+  resolveCurrentAccountRefreshDescription,
   saveCurrentAccountRefreshMinutesMap,
 } from '../utils/currentAccountRefresh';
+import { setClaudeQuotaDisplayRemainingEnabled } from '../utils/claudeQuotaDisplayPreference';
 import type { Account } from '../types/account';
-import type { CodexAccount, CodexQuickConfig } from '../types/codex';
+import type {
+  CodexAccount,
+  CodexExperimentalModelDefinition,
+  CodexQuickConfig,
+} from '../types/codex';
 import { getDisplayGroups, type DisplayGroup } from '../services/groupService';
+import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
+import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
+import { useAntigravityQuotaCapsuleSyncStatus } from '../hooks/useAntigravityQuotaCapsuleSyncStatus';
+import { AntigravityMenuBarQuotaSelect } from './AntigravityMenuBarQuotaSelect';
 import {
   readAccountsOverviewFilterPersistenceEnabled,
   resolveAccountsOverviewScopeFromQuickSettingsType,
   setAccountsOverviewFilterPersistenceEnabled,
 } from '../utils/accountsOverviewFilterPersistence';
+import { CodexSshSyncSettingsControl } from './codex/CodexSshSyncSettingsControl';
+import { CodexContextManagementControl } from './codex/CodexContextManagementControl';
+import { getCodexExperimentalModelErrorMessage } from '../utils/codexExperimentalModel';
+import { CodexExperimentalModelEditor } from './codex/CodexExperimentalModelEditor';
 import './QuickSettingsPopover.css';
 
 /** GeneralConfig from backend */
-interface GeneralConfig {
+interface GeneralConfig extends AntigravityDesktopSettings {
   language: string;
   theme: string;
   ui_scale: number;
   auto_refresh_minutes: number;
   codex_auto_refresh_minutes: number;
+  codex_auto_refresh_plan_types?: string[];
+  claude_auto_refresh_minutes: number;
+  codex_sync_wsl: boolean;
+  codex_app_ui_injection_enabled?: boolean;
+  codex_oauth_app_version?: string;
+  codex_wsl_config_dir: string;
   ghcp_auto_refresh_minutes: number;
   windsurf_auto_refresh_minutes: number;
   kiro_auto_refresh_minutes: number;
   cursor_auto_refresh_minutes: number;
-  gemini_auto_refresh_minutes: number;
+  grok_auto_refresh_minutes: number;
+  grok_sync_official_auth_on_switch: boolean;
+  grok_opencode_sync_on_switch?: boolean;
+  grok_opencode_auth_overwrite_on_switch?: boolean;
   codebuddy_auto_refresh_minutes: number;
   codebuddy_cn_auto_refresh_minutes: number;
   qoder_auto_refresh_minutes: number;
+  qoder_cn_auto_refresh_minutes: number;
+  zcode_auto_refresh_minutes: number;
+  t3code_auto_refresh_minutes: number;
+  t3code_app_ui_injection_enabled?: boolean;
   trae_auto_refresh_minutes: number;
+  trae_solo_auto_refresh_minutes: number;
+  trae_cn_auto_refresh_minutes: number;
+  trae_solo_cn_auto_refresh_minutes: number;
   workbuddy_auto_refresh_minutes: number;
+  minimax_code_auto_refresh_minutes: number;
   zed_auto_refresh_minutes: number;
   close_behavior: string;
   minimize_behavior?: 'dock_and_tray' | 'tray_only';
   hide_dock_icon?: boolean;
+  show_tray_icon?: boolean;
+  tray_icon_style?: 'template' | 'color';
+  menu_bar_left_click_opens_main_window?: boolean;
+  menu_bar_antigravity_metric?: string;
   opencode_app_path: string;
   antigravity_app_path: string;
+  antigravity_legacy_app_path: string;
   codex_app_path: string;
+  claude_app_path: string;
+  claude_app_scan_roots: string;
   codex_specified_app_path: string;
   vscode_app_path: string;
   windsurf_app_path: string;
   kiro_app_path: string;
   cursor_app_path: string;
   codebuddy_app_path: string;
+  codebuddy_share_sessions_on_switch: boolean;
   codebuddy_cn_app_path: string;
+  codebuddy_cn_share_sessions_on_switch: boolean;
   qoder_app_path: string;
+  qoder_cn_app_path: string;
+  zcode_app_path: string;
+  t3code_app_path: string;
+  orca_app_path: string;
   trae_app_path: string;
+  trae_solo_app_path: string;
+  trae_cn_app_path: string;
+  trae_solo_cn_app_path: string;
+  trae_share_sessions_on_switch: boolean;
+  trae_solo_share_sessions_on_switch: boolean;
+  trae_cn_share_sessions_on_switch: boolean;
+  trae_solo_cn_share_sessions_on_switch: boolean;
+  trae_app_scan_roots: string;
+  trae_solo_app_scan_roots: string;
+  trae_cn_app_scan_roots: string;
+  trae_solo_cn_app_scan_roots: string;
   workbuddy_app_path: string;
+  workbuddy_share_sessions_on_switch: boolean;
+  workbuddy_ai_share_sessions_on_switch: boolean;
+  minimax_code_app_path: string;
   zed_app_path: string;
   opencode_sync_on_switch: boolean;
   opencode_auth_overwrite_on_switch: boolean;
@@ -88,14 +184,25 @@ interface GeneralConfig {
   ghcp_opencode_auth_overwrite_on_switch: boolean;
   ghcp_launch_on_switch: boolean;
   openclaw_auth_overwrite_on_switch: boolean;
+  hermes_auth_overwrite_on_switch?: boolean;
   codex_launch_on_switch: boolean;
+  codex_auto_restore_takeover_on_launch: boolean;
+  antigravity_launch_on_switch: boolean;
   codex_restart_specified_app_on_switch: boolean;
   codex_local_access_entry_visible: boolean;
+  codex_hide_relay_quota?: boolean;
   antigravity_dual_switch_no_restart_enabled: boolean;
+  auto_switch_claude_enabled?: boolean;
+  auto_switch_claude_threshold?: number | null;
+  auto_switch_antigravity_enabled?: boolean;
+  auto_switch_antigravity_threshold?: number | null;
   auto_switch_enabled: boolean;
   auto_switch_threshold: number;
   auto_switch_credits_enabled: boolean;
   auto_switch_credits_threshold: number;
+  auto_switch_window_thresholds_enabled?: boolean;
+  auto_switch_five_hour_threshold?: number;
+  auto_switch_weekly_threshold?: number;
   auto_switch_scope_mode: string;
   auto_switch_selected_group_ids: string[];
   auto_switch_account_scope_mode?: string;
@@ -119,143 +226,210 @@ interface GeneralConfig {
   kiro_quota_alert_threshold: number;
   cursor_quota_alert_enabled: boolean;
   cursor_quota_alert_threshold: number;
-  gemini_quota_alert_enabled: boolean;
-  gemini_quota_alert_threshold: number;
+  grok_quota_alert_enabled: boolean;
+  grok_quota_alert_threshold: number;
+  claude_quota_alert_enabled: boolean;
+  claude_quota_alert_threshold: number;
+  claude_quota_display_remaining?: boolean;
+  claude_share_code_sessions_on_switch?: boolean;
   codebuddy_quota_alert_enabled: boolean;
   codebuddy_quota_alert_threshold: number;
   codebuddy_cn_quota_alert_enabled: boolean;
   codebuddy_cn_quota_alert_threshold: number;
   qoder_quota_alert_enabled: boolean;
   qoder_quota_alert_threshold: number;
+  qoder_cn_quota_alert_enabled: boolean;
+  qoder_cn_quota_alert_threshold: number;
   trae_quota_alert_enabled: boolean;
   trae_quota_alert_threshold: number;
+  trae_solo_quota_alert_enabled: boolean;
+  trae_solo_quota_alert_threshold: number;
+  trae_cn_quota_alert_enabled: boolean;
+  trae_cn_quota_alert_threshold: number;
+  trae_solo_cn_quota_alert_enabled: boolean;
+  trae_solo_cn_quota_alert_threshold: number;
   workbuddy_quota_alert_enabled: boolean;
   workbuddy_quota_alert_threshold: number;
+  minimax_code_quota_alert_enabled: boolean;
+  minimax_code_quota_alert_threshold: number;
   zed_quota_alert_enabled: boolean;
   zed_quota_alert_threshold: number;
 }
 
-export type QuickSettingsType =
+export type QuickSettingsType = StandardQuickSettingsType | 'gemini_desktop';
+
+type StandardQuickSettingsType =
   | 'antigravity'
   | 'codex'
+  | 'claude'
   | 'github_copilot'
   | 'windsurf'
   | 'kiro'
   | 'cursor'
-  | 'gemini'
+  | 'grok'
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
+  | 'zcode'
+  | 't3code'
+  | 'orca'
   | 'trae'
+  | 'trae_solo'
+  | 'trae_cn'
+  | 'trae_solo_cn'
   | 'workbuddy'
+  | 'workbuddy_ai'
+  | 'minimaxcode'
+  | 'zed';
+
+type AppPathTarget =
+  | 'antigravity'
+  | 'antigravity_legacy'
+  | 'codex'
+  | 'claude'
+  | 'vscode'
+  | 'windsurf'
+  | 'kiro'
+  | 'cursor'
+  | 'codebuddy'
+  | 'codebuddy_cn'
+  | 'qoder'
+  | 'qoder_cn'
+  | 'zcode'
+  | 't3code'
+  | 'orca'
+  | 'trae'
+  | 'trae_solo'
+  | 'trae_cn'
+  | 'trae_solo_cn'
+  | 'workbuddy'
+  | 'minimaxcode'
   | 'zed';
 
 type QuotaAlertEnabledKey =
   | 'quota_alert_enabled'
   | 'codex_quota_alert_enabled'
+  | 'claude_quota_alert_enabled'
   | 'ghcp_quota_alert_enabled'
   | 'windsurf_quota_alert_enabled'
   | 'kiro_quota_alert_enabled'
   | 'cursor_quota_alert_enabled'
-  | 'gemini_quota_alert_enabled'
+  | 'grok_quota_alert_enabled'
   | 'codebuddy_quota_alert_enabled'
   | 'codebuddy_cn_quota_alert_enabled'
   | 'qoder_quota_alert_enabled'
+  | 'qoder_cn_quota_alert_enabled'
   | 'trae_quota_alert_enabled'
+  | 'trae_solo_quota_alert_enabled'
+  | 'trae_cn_quota_alert_enabled'
+  | 'trae_solo_cn_quota_alert_enabled'
   | 'workbuddy_quota_alert_enabled'
+  | 'minimax_code_quota_alert_enabled'
   | 'zed_quota_alert_enabled';
 type QuotaAlertThresholdKey =
   | 'quota_alert_threshold'
   | 'codex_quota_alert_threshold'
+  | 'claude_quota_alert_threshold'
   | 'ghcp_quota_alert_threshold'
   | 'windsurf_quota_alert_threshold'
   | 'kiro_quota_alert_threshold'
   | 'cursor_quota_alert_threshold'
-  | 'gemini_quota_alert_threshold'
+  | 'grok_quota_alert_threshold'
   | 'codebuddy_quota_alert_threshold'
   | 'codebuddy_cn_quota_alert_threshold'
   | 'qoder_quota_alert_threshold'
+  | 'qoder_cn_quota_alert_threshold'
   | 'trae_quota_alert_threshold'
+  | 'trae_solo_quota_alert_threshold'
+  | 'trae_cn_quota_alert_threshold'
+  | 'trae_solo_cn_quota_alert_threshold'
   | 'workbuddy_quota_alert_threshold'
+  | 'minimax_code_quota_alert_threshold'
   | 'zed_quota_alert_threshold';
 type CodexWindowThresholdKey =
   | 'codex_auto_switch_primary_threshold'
   | 'codex_auto_switch_secondary_threshold'
   | 'codex_quota_alert_primary_threshold'
-  | 'codex_quota_alert_secondary_threshold';
+  | 'codex_quota_alert_secondary_threshold'
+  | 'auto_switch_five_hour_threshold'
+  | 'auto_switch_weekly_threshold';
+
+type AppLaunchCandidate = {
+  target_type: string;
+  label: string;
+  target: string;
+  source: string;
+  supports_multi_instance: boolean;
+};
+
+const getAppPathKeyForTarget = (target: AppPathTarget): keyof GeneralConfig => {
+  switch (target) {
+    case 'antigravity':
+      return 'antigravity_app_path';
+    case 'antigravity_legacy':
+      return 'antigravity_legacy_app_path';
+    case 'codex':
+      return 'codex_app_path';
+    case 'claude':
+      return 'claude_app_path';
+    case 'vscode':
+      return 'vscode_app_path';
+    case 'windsurf':
+      return 'windsurf_app_path';
+    case 'kiro':
+      return 'kiro_app_path';
+    case 'cursor':
+      return 'cursor_app_path';
+    case 'codebuddy':
+      return 'codebuddy_app_path';
+    case 'codebuddy_cn':
+      return 'codebuddy_cn_app_path';
+    case 'qoder':
+      return 'qoder_app_path';
+    case 'qoder_cn':
+      return 'qoder_cn_app_path';
+    case 'zcode':
+      return 'zcode_app_path';
+    case 't3code':
+      return 't3code_app_path';
+    case 'orca':
+      return 'orca_app_path';
+    case 'trae':
+      return 'trae_app_path';
+    case 'trae_solo':
+      return 'trae_solo_app_path';
+    case 'trae_cn':
+      return 'trae_cn_app_path';
+    case 'trae_solo_cn':
+      return 'trae_solo_cn_app_path';
+    case 'workbuddy':
+      return 'workbuddy_app_path';
+    case 'minimaxcode':
+      return 'minimax_code_app_path';
+    case 'zed':
+      return 'zed_app_path';
+  }
+};
 
 interface QuickSettingsPopoverProps {
   type: QuickSettingsType;
+  antigravityRuntimeTarget?: AntigravityRuntimeTarget;
 }
 
 const AUTO_SWITCH_SCOPE_ALL_ACCOUNTS: AutoSwitchAccountScopeMode = 'all_accounts';
 const AUTO_SWITCH_SCOPE_SELECTED_ACCOUNTS: AutoSwitchAccountScopeMode = 'selected_accounts';
 const CURRENT_ACCOUNT_REFRESH_PRESETS = ['1', '2', '5', '10', '15'];
-const DEFAULT_AUTO_COMPACT_TOKEN_LIMIT = 900000;
-const CONTEXT_WINDOW_516K = 516000;
-const AUTO_COMPACT_TOKEN_LIMIT_516K = 460000;
-const CONTEXT_WINDOW_1M = 1000000;
-const AUTO_COMPACT_TOKEN_LIMIT_1M = 900000;
-
-type CodexQuickConfigBuiltInPresetId = 'default' | 'preset_516k' | 'preset_1m';
-type CodexQuickConfigPresetId = CodexQuickConfigBuiltInPresetId | 'custom';
-
-interface CodexQuickConfigTarget {
-  modelContextWindow: number | null;
-  autoCompactTokenLimit: number | null;
-}
-
-const CODEX_QUICK_CONFIG_PRESETS: Record<CodexQuickConfigBuiltInPresetId, CodexQuickConfigTarget> = {
-  default: {
-    modelContextWindow: null,
-    autoCompactTokenLimit: null,
-  },
-  preset_516k: {
-    modelContextWindow: CONTEXT_WINDOW_516K,
-    autoCompactTokenLimit: AUTO_COMPACT_TOKEN_LIMIT_516K,
-  },
-  preset_1m: {
-    modelContextWindow: CONTEXT_WINDOW_1M,
-    autoCompactTokenLimit: AUTO_COMPACT_TOKEN_LIMIT_1M,
-  },
-};
-
-function parsePositiveInteger(value: string): number | null {
-  const parsed = Number.parseInt(value.trim(), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return parsed;
-}
-
-function resolveCodexQuickConfigPresetId(
-  modelContextWindow: number | null,
-  autoCompactTokenLimit: number | null,
-): CodexQuickConfigPresetId {
-  if (modelContextWindow === null && autoCompactTokenLimit === null) {
-    return 'default';
-  }
-  if (
-    modelContextWindow === CODEX_QUICK_CONFIG_PRESETS.preset_516k.modelContextWindow &&
-    autoCompactTokenLimit === CODEX_QUICK_CONFIG_PRESETS.preset_516k.autoCompactTokenLimit
-  ) {
-    return 'preset_516k';
-  }
-  if (
-    modelContextWindow === CODEX_QUICK_CONFIG_PRESETS.preset_1m.modelContextWindow &&
-    autoCompactTokenLimit === CODEX_QUICK_CONFIG_PRESETS.preset_1m.autoCompactTokenLimit
-  ) {
-    return 'preset_1m';
-  }
-  return 'custom';
-}
-
 const getCurrentAccountRefreshPlatformForType = (
-  platformType: QuickSettingsType,
-): CurrentAccountRefreshPlatform => {
+  platformType: StandardQuickSettingsType,
+): CurrentAccountRefreshPlatform | null => {
   switch (platformType) {
     case 'antigravity':
       return 'antigravity';
     case 'codex':
       return 'codex';
+    case 'claude':
+      return 'claude';
     case 'github_copilot':
       return 'ghcp';
     case 'windsurf':
@@ -264,18 +438,36 @@ const getCurrentAccountRefreshPlatformForType = (
       return 'kiro';
     case 'cursor':
       return 'cursor';
-    case 'gemini':
-      return 'gemini';
+    case 'grok':
+      return 'grok';
     case 'codebuddy':
       return 'codebuddy';
     case 'codebuddy_cn':
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
+    case 'zcode':
+      return 'zcode';
+    case 't3code':
+      return 't3code';
+    case 'orca':
+      return null;
     case 'trae':
       return 'trae';
+    case 'trae_solo':
+      return 'trae_solo';
+    case 'trae_cn':
+      return 'trae_cn';
+    case 'trae_solo_cn':
+      return 'trae_solo_cn';
     case 'workbuddy':
       return 'workbuddy';
+    case 'workbuddy_ai':
+      return null;
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
   }
@@ -288,8 +480,51 @@ const normalizeAutoSwitchAccountScopeMode = (
     ? AUTO_SWITCH_SCOPE_SELECTED_ACCOUNTS
     : AUTO_SWITCH_SCOPE_ALL_ACCOUNTS;
 
-export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
+export function QuickSettingsPopover(props: QuickSettingsPopoverProps) {
+  if (props.type === 'gemini_desktop') return isPlatformAvailable('gemini_desktop') ? <GeminiQuickSettings /> : null;
+  return <StandardQuickSettingsPopover {...props} type={props.type} />;
+}
+
+function GeminiQuickSettings() {
   const { t } = useTranslation();
+  const [isOpen, setIsOpen] = useState(false);
+  const close = useCallback(() => setIsOpen(false), []);
+  useEscClose(isOpen, close);
+  const title = `${t('nav.gemini')} ${t('nav.settings')}`;
+  return (
+    <div className="quick-settings-wrapper">
+      <button className="btn btn-secondary icon-only" type="button" onClick={() => setIsOpen(true)}
+        title={title} aria-label={title} aria-haspopup="dialog" aria-expanded={isOpen}>
+        <Settings size={14} />
+      </button>
+      {isOpen && createPortal(
+        <div className="qs-overlay">
+          <div className="qs-modal qs-modal--gemini_desktop" role="dialog" aria-modal="true" aria-label={title}>
+            <div className="qs-header">
+              <span className="qs-title">{title}</span>
+              <button className="qs-close" type="button" onClick={close} aria-label={t('common.close')}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="qs-body">
+              <GeminiDesktopSettingsPanel variant="quick" />
+            </div>
+          </div>
+        </div>, document.body)}
+    </div>
+  );
+}
+
+function StandardQuickSettingsPopover({
+  type,
+  antigravityRuntimeTarget = DEFAULT_ANTIGRAVITY_RUNTIME_TARGET,
+}: Omit<QuickSettingsPopoverProps, 'type'> & { type: StandardQuickSettingsType }) {
+  const { t } = useTranslation();
+  const isWindows = usePlatformRuntimeSupport('windows-only');
+  const isMacOS = usePlatformRuntimeSupport('macos-only');
+  const remoteCodexOAuthAppVersion = useRemoteConfigStore(
+    (state) => state.state.codexOAuthAppVersion,
+  );
   const overviewFilterScope = useMemo(
     () => resolveAccountsOverviewScopeFromQuickSettingsType(type),
     [type],
@@ -300,22 +535,27 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     );
   const [isOpen, setIsOpen] = useState(false);
   const [config, setConfig] = useState<GeneralConfig | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [pathClient, setPathClient] = useState<AntigravityRuntimeTarget>();
+  const antigravityPathTarget = pathClient ?? antigravityRuntimeTarget;
   const [pathDetecting, setPathDetecting] = useState(false);
+  const [appLaunchCandidates, setAppLaunchCandidates] = useState<AppLaunchCandidate[]>([]);
+  useEffect(() => {
+    if (!isOpen) setPathClient(undefined);
+  }, [isOpen]);
   const [openingCodexConfig, setOpeningCodexConfig] = useState(false);
-  const [codexQuickConfig, setCodexQuickConfig] = useState<CodexQuickConfig | null>(null);
-  const [codexQuickConfigPresetId, setCodexQuickConfigPresetId] =
-    useState<CodexQuickConfigPresetId>('default');
-  const [codexQuickContextWindowInput, setCodexQuickContextWindowInput] = useState(
-    String(CONTEXT_WINDOW_1M),
-  );
-  const [codexQuickCompactLimitInput, setCodexQuickCompactLimitInput] = useState(
-    String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
-  );
-  const [codexQuickConfigLoading, setCodexQuickConfigLoading] = useState(false);
-  const [codexQuickConfigSaving, setCodexQuickConfigSaving] = useState(false);
-  const [codexQuickConfigError, setCodexQuickConfigError] = useState<string | null>(null);
-  const [codexQuickConfigNotice, setCodexQuickConfigNotice] = useState<string | null>(null);
+  const [codexModelManagementConfig, setCodexModelManagementConfig] =
+    useState<CodexQuickConfig | null>(null);
+  const [codexModelManagementLoading, setCodexModelManagementLoading] = useState(false);
+  const [codexModelManagementSaving, setCodexModelManagementSaving] = useState(false);
+  const [codexModelManagementError, setCodexModelManagementError] = useState<string | null>(null);
+  const [codexModelManagementNotice, setCodexModelManagementNotice] = useState<string | null>(null);
+  const [codexModelManagementModels, setCodexModelManagementModels] = useState<
+    CodexExperimentalModelDefinition[]
+  >([]);
+  const [codexModelManagementDefaultModelId, setCodexModelManagementDefaultModelId] =
+    useState<string | null>(null);
+  const [codexModelManagementModelsError, setCodexModelManagementModelsError] =
+    useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshEditing, setRefreshEditing] = useState(false);
   const [currentAccountRefreshEditing, setCurrentAccountRefreshEditing] = useState(false);
@@ -331,6 +571,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   const [codexAutoSwitchSecondaryCustomThreshold, setCodexAutoSwitchSecondaryCustomThreshold] = useState('');
   const [codexQuotaAlertPrimaryCustomThreshold, setCodexQuotaAlertPrimaryCustomThreshold] = useState('');
   const [codexQuotaAlertSecondaryCustomThreshold, setCodexQuotaAlertSecondaryCustomThreshold] = useState('');
+  const [agFiveHourCustomThreshold, setAgFiveHourCustomThreshold] = useState('');
+  const [agWeeklyCustomThreshold, setAgWeeklyCustomThreshold] = useState('');
   const [autoSwitchDisplayGroups, setAutoSwitchDisplayGroups] = useState<DisplayGroup[]>([]);
   const [antigravityAccounts, setAntigravityAccounts] = useState<Account[]>([]);
   const [antigravityAccountGroups, setAntigravityAccountGroups] = useState<AccountGroup[]>([]);
@@ -339,12 +581,27 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   const [codexShowCodeReviewQuota, setCodexShowCodeReviewQuota] = useState(
     isCodexCodeReviewQuotaVisibleByDefault,
   );
+  const [codexShowAdditionalQuota, setCodexShowAdditionalQuota] = useState(
+    isCodexAdditionalQuotaVisibleByDefault,
+  );
+  const [codexPlanBadgeStyle, setCodexPlanBadgeStyle] = useState<CodexPlanBadgeStyle>(
+    getCodexPlanBadgeStyle,
+  );
   const [currentAccountRefreshMap, setCurrentAccountRefreshMap] =
     useState<CurrentAccountRefreshMinutesMap>(() => buildDefaultCurrentAccountRefreshMinutesMap());
   const [antigravitySeamlessSwitchUnlocked, setAntigravitySeamlessSwitchUnlocked] = useState(
     isAntigravitySeamlessSwitchFeatureUnlocked,
   );
+  const antigravityQuotaCapsuleSyncActive = useAntigravityQuotaCapsuleSyncStatus(
+    config !== null && readAntigravityDesktopSettings(config).antigravity_desktop_quota_capsule_enabled,
+    antigravityRuntimeTarget,
+    isOpen && type === 'antigravity',
+  );
   const modalRef = useRef<HTMLDivElement>(null);
+  const configRef = useRef<GeneralConfig | null>(null);
+  const configSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const configSaveVersionRef = useRef(0);
+  const configLoadVersionRef = useRef(0);
   const refreshPresets = ['-1', '2', '5', '10', '15'];
   const thresholdPresets = ['0', '20', '40', '60'];
   const creditsThresholdPresets = ['0', '5', '10', '20'];
@@ -362,9 +619,11 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
             : disabledReason === 'tos_violation'
               ? 'TOS_VIOLATION'
               : getSubscriptionTier(account.quota);
+        const badge = getAntigravityTierBadge(account.quota);
         return {
           id: account.id,
           label: account.email,
+          badge: <span className={`tier-badge ${badge.className}`} title={badge.rawTier || badge.label}>{badge.label}</span>,
           searchableText: account.email,
           tags: account.tags || [],
           type: typeValue,
@@ -385,11 +644,12 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     () =>
       codexAccounts.map((account) => ({
         id: account.id,
-        label: account.email,
-        searchableText: account.email,
+        label: resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")),
+        badge: <CodexAccountPlanBadge account={account} />,
+        searchableText: [resolveCodexAccountDisplayName(account, t("common.apiKeyAccount")), account.email, account.api_base_url].join(" "),
         tags: account.tags || [],
       })),
-    [codexAccounts],
+    [codexAccounts, t],
   );
   const codexScopeGroups = useMemo(
     () =>
@@ -400,261 +660,124 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
       })),
     [codexAccountGroups],
   );
-  const applyCodexQuickConfig = useCallback((nextConfig: CodexQuickConfig) => {
-    const detectedModelContextWindow = nextConfig.detected_model_context_window ?? null;
-    const detectedAutoCompactTokenLimit = nextConfig.detected_auto_compact_token_limit ?? null;
-    const presetId = resolveCodexQuickConfigPresetId(
-      detectedModelContextWindow,
-      detectedAutoCompactTokenLimit,
-    );
-    setCodexQuickConfig(nextConfig);
-    setCodexQuickConfigPresetId(presetId);
-    setCodexQuickContextWindowInput(
-      String(detectedModelContextWindow ?? CONTEXT_WINDOW_1M),
-    );
-    setCodexQuickCompactLimitInput(
-      String(detectedAutoCompactTokenLimit ?? DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
-    );
-  }, []);
-
-  const loadCodexQuickConfig = useCallback(async () => {
-    if (type !== 'codex') {
-      setCodexQuickConfig(null);
-      setCodexQuickConfigPresetId('default');
-      setCodexQuickContextWindowInput(String(CONTEXT_WINDOW_1M));
-      setCodexQuickCompactLimitInput(String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT));
-      setCodexQuickConfigError(null);
-      setCodexQuickConfigNotice(null);
-      setCodexQuickConfigLoading(false);
-      setCodexQuickConfigSaving(false);
-      return;
-    }
-
-    setCodexQuickConfigLoading(true);
-    setCodexQuickConfigError(null);
-    setCodexQuickConfigNotice(null);
+  const loadCodexModelManagement = useCallback(async () => {
+    if (type !== 'codex') return;
+    setCodexModelManagementLoading(true);
+    setCodexModelManagementError(null);
+    setCodexModelManagementNotice(null);
     try {
-      const quickConfig = await codexService.getCodexQuickConfig();
-      applyCodexQuickConfig(quickConfig);
-    } catch (err) {
-      setCodexQuickConfigError(
+      const loaded = await codexService.getCodexQuickConfig();
+      setCodexModelManagementConfig(loaded);
+      setCodexModelManagementModels(loaded.experimental_model_catalog_models);
+      setCodexModelManagementDefaultModelId(
+        loaded.experimental_model_catalog_default_model_id ?? null,
+      );
+      setCodexModelManagementModelsError(null);
+    } catch (loadError) {
+      setCodexModelManagementError(
         t('quickSettings.codex.quickConfig.loadFailed', {
-          defaultValue: '加载当前 Codex 配置失败：{{error}}',
-          error: String(err),
+          error: String(loadError),
         }),
       );
     } finally {
-      setCodexQuickConfigLoading(false);
+      setCodexModelManagementLoading(false);
     }
-  }, [applyCodexQuickConfig, t, type]);
+  }, [t, type]);
 
-  const codexQuickPresetOptions = useMemo(
-    () => [
-      {
-        id: 'default' as CodexQuickConfigPresetId,
-        label: t('quickSettings.codex.quickConfig.presetDefaultShort', '默认'),
-        desc: t(
-          'quickSettings.codex.quickConfig.presetDefaultDesc',
-          '移除两个字段，回到官方默认',
-        ),
-      },
-      {
-        id: 'preset_516k' as CodexQuickConfigPresetId,
-        label: t('quickSettings.codex.quickConfig.preset516kShort', '516K'),
-        desc: t(
-          'quickSettings.codex.quickConfig.preset516kDesc',
-          'context=516000 / compact=460000',
-        ),
-      },
-      {
-        id: 'preset_1m' as CodexQuickConfigPresetId,
-        label: t('quickSettings.codex.quickConfig.preset1mShort', '1M'),
-        desc: t(
-          'quickSettings.codex.quickConfig.preset1mDesc',
-          'context=1000000 / compact=900000',
-        ),
-      },
-      {
-        id: 'custom' as CodexQuickConfigPresetId,
-        label: t('quickSettings.codex.quickConfig.presetCustomShort', '自定义'),
-        desc: t(
-          'quickSettings.codex.quickConfig.presetCustomDesc',
-          '手动填写上下文与压缩阈值',
-        ),
-      },
-    ],
-    [t],
-  );
-
-  const codexQuickIsCustomPreset = codexQuickConfigPresetId === 'custom';
-  const codexQuickDetectedModelContextWindow =
-    codexQuickConfig?.detected_model_context_window ?? null;
-  const codexQuickDetectedAutoCompactTokenLimit =
-    codexQuickConfig?.detected_auto_compact_token_limit ?? null;
-  const codexQuickParsedContextWindow = useMemo(
-    () => parsePositiveInteger(codexQuickContextWindowInput),
-    [codexQuickContextWindowInput],
-  );
-  const codexQuickParsedCompactLimit = useMemo(
-    () => parsePositiveInteger(codexQuickCompactLimitInput),
-    [codexQuickCompactLimitInput],
-  );
-  const codexQuickContextWindowError = useMemo(() => {
-    if (!codexQuickIsCustomPreset) return null;
-    if (codexQuickParsedContextWindow !== null) return null;
-    return t(
-      'quickSettings.codex.quickConfig.validation.contextWindowInvalid',
-      '上下文窗口必须是大于 0 的整数',
-    );
-  }, [codexQuickIsCustomPreset, codexQuickParsedContextWindow, t]);
-  const codexQuickCompactLimitError = useMemo(() => {
-    if (!codexQuickIsCustomPreset) return null;
-    if (codexQuickParsedCompactLimit !== null) return null;
-    return t(
-      'quickSettings.codex.quickConfig.validation.autoCompactInvalid',
-      '自动压缩阈值必须是大于 0 的整数',
-    );
-  }, [codexQuickIsCustomPreset, codexQuickParsedCompactLimit, t]);
-  const codexQuickValidationError =
-    codexQuickContextWindowError ?? codexQuickCompactLimitError;
-  const codexQuickTargetConfig = useMemo<CodexQuickConfigTarget>(() => {
-    if (codexQuickConfigPresetId === 'custom') {
-      return {
-        modelContextWindow: codexQuickParsedContextWindow,
-        autoCompactTokenLimit: codexQuickParsedCompactLimit,
-      };
+  const toggleCodexModelManagement = useCallback(async () => {
+    if (!codexModelManagementConfig || codexModelManagementSaving) return;
+    const enabled = !codexModelManagementConfig.experimental_model_catalog_enabled;
+    if (enabled) {
+      const confirmed = await confirmDialog(
+        t('codex.modelManagement.enableConfirmDescription'),
+        {
+          title: t('codex.modelManagement.enableConfirmTitle'),
+          okLabel: t('codex.modelManagement.enable'),
+          cancelLabel: t('common.cancel'),
+          kind: 'warning',
+        },
+      );
+      if (!confirmed) return;
     }
-    return CODEX_QUICK_CONFIG_PRESETS[codexQuickConfigPresetId];
-  }, [
-    codexQuickConfigPresetId,
-    codexQuickParsedCompactLimit,
-    codexQuickParsedContextWindow,
-  ]);
-  const codexQuickDetectedPresetId = useMemo(
-    () =>
-      resolveCodexQuickConfigPresetId(
-        codexQuickDetectedModelContextWindow,
-        codexQuickDetectedAutoCompactTokenLimit,
-      ),
-    [codexQuickDetectedAutoCompactTokenLimit, codexQuickDetectedModelContextWindow],
-  );
-  const codexQuickConfigDirty = useMemo(() => {
-    if (!codexQuickConfig) return false;
-    return (
-      codexQuickDetectedModelContextWindow !==
-        codexQuickTargetConfig.modelContextWindow ||
-      codexQuickDetectedAutoCompactTokenLimit !==
-        codexQuickTargetConfig.autoCompactTokenLimit
-    );
-  }, [
-    codexQuickConfig,
-    codexQuickDetectedAutoCompactTokenLimit,
-    codexQuickDetectedModelContextWindow,
-    codexQuickTargetConfig.autoCompactTokenLimit,
-    codexQuickTargetConfig.modelContextWindow,
-  ]);
-  const codexQuickConfigWarning = useMemo(() => {
-    if (!codexQuickConfig) return null;
-    if (
-      (codexQuickDetectedModelContextWindow == null) !==
-      (codexQuickDetectedAutoCompactTokenLimit == null)
-    ) {
-      return t('quickSettings.codex.quickConfig.partialDetected', {
-        defaultValue:
-          '检测到当前两个字段并不完整：model_context_window={{context}}，model_auto_compact_token_limit={{compact}}。保存后会按当前方案改写。',
-        context:
-          codexQuickDetectedModelContextWindow ??
-          t('quickSettings.codex.quickConfig.notSet', '未设置'),
-        compact:
-          codexQuickDetectedAutoCompactTokenLimit ??
-          t('quickSettings.codex.quickConfig.notSet', '未设置'),
-      });
-    }
-    if (codexQuickDetectedPresetId === 'custom' && codexQuickConfigPresetId !== 'custom') {
-      return t('quickSettings.codex.quickConfig.customDetected', {
-        defaultValue:
-          '检测到当前 config.toml 为自定义值：model_context_window={{context}}，model_auto_compact_token_limit={{compact}}。保存后会按你选择的预设改写。',
-        context:
-          codexQuickDetectedModelContextWindow ??
-          t('quickSettings.codex.quickConfig.notSet', '未设置'),
-        compact:
-          codexQuickDetectedAutoCompactTokenLimit ??
-          t('quickSettings.codex.quickConfig.notSet', '未设置'),
-      });
-    }
-    return null;
-  }, [
-    codexQuickConfig,
-    codexQuickConfigPresetId,
-    codexQuickDetectedAutoCompactTokenLimit,
-    codexQuickDetectedModelContextWindow,
-    codexQuickDetectedPresetId,
-    t,
-  ]);
-
-  const handleCodexQuickPresetChange = useCallback(
-    (nextPreset: CodexQuickConfigPresetId) => {
-      setCodexQuickConfigNotice(null);
-      setCodexQuickConfigError(null);
-      setCodexQuickConfigPresetId(nextPreset);
-      if (nextPreset !== 'custom') {
-        const preset = CODEX_QUICK_CONFIG_PRESETS[nextPreset];
-        setCodexQuickContextWindowInput(
-          String(preset.modelContextWindow ?? CONTEXT_WINDOW_1M),
-        );
-        setCodexQuickCompactLimitInput(
-          String(
-            preset.autoCompactTokenLimit ?? DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
-          ),
-        );
-      }
-    },
-    [],
-  );
-
-  const handleSaveCodexQuickConfig = useCallback(async () => {
-    if (type !== 'codex' || codexQuickConfigLoading || codexQuickConfigSaving) {
-      return;
-    }
-    setCodexQuickConfigError(null);
-    setCodexQuickConfigNotice(null);
-    if (codexQuickValidationError) {
-      setCodexQuickConfigError(codexQuickValidationError);
-      return;
-    }
-    setCodexQuickConfigSaving(true);
+    setCodexModelManagementSaving(true);
+    setCodexModelManagementError(null);
+    setCodexModelManagementNotice(null);
     try {
-      const saved = await codexService.saveCodexQuickConfig(
-        codexQuickTargetConfig.modelContextWindow ?? undefined,
-        codexQuickTargetConfig.autoCompactTokenLimit ?? undefined,
+      const saved = await codexService.saveCodexModelCatalog(
+        enabled,
+        codexModelManagementModels,
+        codexModelManagementDefaultModelId,
       );
-      applyCodexQuickConfig(saved);
-      setCodexQuickConfigNotice(
-        t(
-          'quickSettings.codex.quickConfig.saveSuccess',
-          '当前 Codex 配置已保存',
-        ),
+      setCodexModelManagementConfig(saved);
+      setCodexModelManagementModels(saved.experimental_model_catalog_models);
+      setCodexModelManagementDefaultModelId(
+        saved.experimental_model_catalog_default_model_id ?? null,
       );
+      setCodexModelManagementModelsError(null);
+      setCodexModelManagementNotice(t('quickSettings.codex.quickConfig.saveSuccess'));
       window.dispatchEvent(new Event('config-updated'));
-    } catch (err) {
-      setCodexQuickConfigError(
-        t('quickSettings.codex.quickConfig.saveFailed', {
-          defaultValue: '保存当前 Codex 配置失败：{{error}}',
-          error: String(err),
-        }),
+    } catch (saveError) {
+      setCodexModelManagementError(
+        getCodexExperimentalModelErrorMessage(t, saveError) ??
+          t('quickSettings.codex.quickConfig.saveFailed', {
+            error: String(saveError),
+          }),
       );
     } finally {
-      setCodexQuickConfigSaving(false);
+      setCodexModelManagementSaving(false);
     }
   }, [
-    applyCodexQuickConfig,
-    codexQuickConfigLoading,
-    codexQuickConfigSaving,
-    codexQuickTargetConfig.autoCompactTokenLimit,
-    codexQuickTargetConfig.modelContextWindow,
-    codexQuickValidationError,
+    codexModelManagementConfig,
+    codexModelManagementDefaultModelId,
+    codexModelManagementModels,
+    codexModelManagementSaving,
     t,
-    type,
+  ]);
+
+  const saveCodexManagedModels = useCallback(async () => {
+    if (
+      !codexModelManagementConfig?.experimental_model_catalog_enabled ||
+      codexModelManagementSaving
+    ) {
+      return;
+    }
+    if (codexModelManagementModelsError) {
+      setCodexModelManagementError(codexModelManagementModelsError);
+      return;
+    }
+    setCodexModelManagementSaving(true);
+    setCodexModelManagementError(null);
+    setCodexModelManagementNotice(null);
+    try {
+      const saved = await codexService.saveCodexModelCatalog(
+        true,
+        codexModelManagementModels,
+        codexModelManagementDefaultModelId,
+      );
+      setCodexModelManagementConfig(saved);
+      setCodexModelManagementModels(saved.experimental_model_catalog_models);
+      setCodexModelManagementDefaultModelId(
+        saved.experimental_model_catalog_default_model_id ?? null,
+      );
+      setCodexModelManagementNotice(t('quickSettings.codex.quickConfig.saveSuccess'));
+      window.dispatchEvent(new Event('config-updated'));
+    } catch (saveError) {
+      setCodexModelManagementError(
+        getCodexExperimentalModelErrorMessage(t, saveError) ??
+          t('quickSettings.codex.quickConfig.saveFailed', {
+            error: String(saveError),
+          }),
+      );
+    } finally {
+      setCodexModelManagementSaving(false);
+    }
+  }, [
+    codexModelManagementConfig,
+    codexModelManagementDefaultModelId,
+    codexModelManagementModels,
+    codexModelManagementModelsError,
+    codexModelManagementSaving,
+    t,
   ]);
 
   const handleOverviewFilterPersistenceToggle = useCallback(
@@ -669,16 +792,18 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   useEffect(() => {
     if (isOpen) {
       loadConfig();
-      if (type === 'codex') {
-        void loadCodexQuickConfig();
-      }
+      if (type === 'codex') void loadCodexModelManagement();
       setCodexShowCodeReviewQuota(isCodexCodeReviewQuotaVisibleByDefault());
       setAntigravitySeamlessSwitchUnlocked(isAntigravitySeamlessSwitchFeatureUnlocked());
       setOverviewFilterPersistenceEnabledState(
         readAccountsOverviewFilterPersistenceEnabled(overviewFilterScope),
       );
+    } else {
+      configLoadVersionRef.current += 1;
+      configRef.current = null;
+      setConfig(null);
     }
-  }, [isOpen, loadCodexQuickConfig, overviewFilterScope, type]);
+  }, [isOpen, loadCodexModelManagement, overviewFilterScope, type]);
 
   useEffect(() => {
     const handleFeatureUnlockChanged = (event: Event) => {
@@ -698,19 +823,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     };
   }, []);
 
-  // Close on Escape
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsOpen(false);
-    };
-
-    document.addEventListener('keydown', handleEsc);
-    return () => {
-      document.removeEventListener('keydown', handleEsc);
-    };
-  }, [isOpen]);
+  useEscClose(isOpen, () => setIsOpen(false));
 
   // 外部触发：按平台类型打开设置弹框
   useEffect(() => {
@@ -729,7 +842,20 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   }, [type]);
 
   const loadConfig = async () => {
+    const loadVersion = configLoadVersionRef.current + 1;
+    configLoadVersionRef.current = loadVersion;
     try {
+      while (true) {
+        const pendingSaves = configSaveQueueRef.current;
+        await pendingSaves;
+        if (pendingSaves === configSaveQueueRef.current) {
+          break;
+        }
+      }
+      if (loadVersion !== configLoadVersionRef.current) {
+        return;
+      }
+      const saveVersionAtStart = configSaveVersionRef.current;
       setError(null);
       const antigravityScopeDataPromise =
         type === 'antigravity'
@@ -748,13 +874,23 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
 
       const [cfg, groups, antigravityScopeData, codexScopeData] = await Promise.all([
         invoke<GeneralConfig>('get_general_config'),
-        getDisplayGroups().catch(() => [] as DisplayGroup[]),
+        type === 'workbuddy_ai' ? [] : getDisplayGroups().catch(() => [] as DisplayGroup[]),
         antigravityScopeDataPromise,
         codexScopeDataPromise,
       ]);
       const [nextAntigravityAccounts, nextAntigravityGroups] = antigravityScopeData;
       const [nextCodexAccounts, nextCodexGroups] = codexScopeData;
+      if (
+        loadVersion !== configLoadVersionRef.current ||
+        saveVersionAtStart !== configSaveVersionRef.current
+      ) {
+        return;
+      }
+      configRef.current = cfg;
       setConfig(cfg);
+      setClaudeQuotaDisplayRemainingEnabled(
+        Boolean(cfg.claude_quota_display_remaining),
+      );
       setAutoSwitchDisplayGroups(groups);
       setAntigravityAccounts(nextAntigravityAccounts || []);
       setAntigravityAccountGroups(nextAntigravityGroups || []);
@@ -774,7 +910,13 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
       setCodexAutoSwitchSecondaryCustomThreshold(String(cfg.codex_auto_switch_secondary_threshold));
       setCodexQuotaAlertPrimaryCustomThreshold(String(cfg.codex_quota_alert_primary_threshold));
       setCodexQuotaAlertSecondaryCustomThreshold(String(cfg.codex_quota_alert_secondary_threshold));
+      setAgFiveHourCustomThreshold(String(cfg.auto_switch_five_hour_threshold ?? 5));
+      setAgWeeklyCustomThreshold(String(cfg.auto_switch_weekly_threshold ?? 5));
+      setAppLaunchCandidates([]);
     } catch (err) {
+      if (loadVersion !== configLoadVersionRef.current) {
+        return;
+      }
       console.error('Failed to load config:', err);
       setError(t('quickSettings.error.loadFailed', {
         error: String(err),
@@ -783,20 +925,38 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     }
   };
 
+  useEffect(() => {
+    if (!isOpen || (type !== 'codex' && type !== 'antigravity' && type !== 'workbuddy_ai')) return;
+    const reload = (event: Event) => {
+      if ((event as CustomEvent).detail === configSaveQueueRef) return;
+      void loadConfig();
+    };
+    window.addEventListener('config-updated', reload);
+    return () => window.removeEventListener('config-updated', reload);
+  }, [isOpen, type]);
+
   const getRefreshKeyForType = (t: QuickSettingsType): keyof GeneralConfig => {
     switch (t) {
       case 'antigravity': return 'auto_refresh_minutes';
       case 'codex': return 'codex_auto_refresh_minutes';
+      case 'claude': return 'claude_auto_refresh_minutes';
       case 'github_copilot': return 'ghcp_auto_refresh_minutes';
       case 'windsurf': return 'windsurf_auto_refresh_minutes';
       case 'kiro': return 'kiro_auto_refresh_minutes';
       case 'cursor': return 'cursor_auto_refresh_minutes';
-      case 'gemini': return 'gemini_auto_refresh_minutes';
+      case 'grok': return 'grok_auto_refresh_minutes';
       case 'codebuddy': return 'codebuddy_auto_refresh_minutes';
       case 'codebuddy_cn': return 'codebuddy_cn_auto_refresh_minutes';
       case 'qoder': return 'qoder_auto_refresh_minutes';
+      case 'qoder_cn': return 'qoder_cn_auto_refresh_minutes';
+      case 'zcode': return 'zcode_auto_refresh_minutes';
+      case 't3code': return 't3code_auto_refresh_minutes';
       case 'trae': return 'trae_auto_refresh_minutes';
+      case 'trae_solo': return 'trae_solo_auto_refresh_minutes';
+      case 'trae_cn': return 'trae_cn_auto_refresh_minutes';
+      case 'trae_solo_cn': return 'trae_solo_cn_auto_refresh_minutes';
       case 'workbuddy': return 'workbuddy_auto_refresh_minutes';
+      case 'minimaxcode': return 'minimax_code_auto_refresh_minutes';
       case 'zed': return 'zed_auto_refresh_minutes';
       default: return 'auto_refresh_minutes';
     }
@@ -804,157 +964,49 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
 
   const saveConfig = useCallback(
     async (updates: Partial<GeneralConfig>) => {
-      if (!config || saving) return;
-      const merged = { ...config, ...updates };
-      setConfig(merged);
-      setSaving(true);
-      try {
-        await invoke('save_general_config', {
-          language: merged.language,
-          theme: merged.theme,
-          uiScale: merged.ui_scale,
-          autoRefreshMinutes: merged.auto_refresh_minutes,
-          codexAutoRefreshMinutes: merged.codex_auto_refresh_minutes,
-          ghcpAutoRefreshMinutes: merged.ghcp_auto_refresh_minutes,
-          windsurfAutoRefreshMinutes: merged.windsurf_auto_refresh_minutes,
-          kiroAutoRefreshMinutes: merged.kiro_auto_refresh_minutes,
-          cursorAutoRefreshMinutes: merged.cursor_auto_refresh_minutes,
-          geminiAutoRefreshMinutes: merged.gemini_auto_refresh_minutes,
-          codebuddyAutoRefreshMinutes: merged.codebuddy_auto_refresh_minutes,
-          codebuddyCnAutoRefreshMinutes: merged.codebuddy_cn_auto_refresh_minutes,
-          workbuddyAutoRefreshMinutes: merged.workbuddy_auto_refresh_minutes,
-          qoderAutoRefreshMinutes: merged.qoder_auto_refresh_minutes,
-          traeAutoRefreshMinutes: merged.trae_auto_refresh_minutes,
-          zedAutoRefreshMinutes: merged.zed_auto_refresh_minutes,
-          closeBehavior: merged.close_behavior,
-          minimizeBehavior: merged.minimize_behavior,
-          hideDockIcon: merged.hide_dock_icon,
-          opencodeAppPath: merged.opencode_app_path,
-          antigravityAppPath: merged.antigravity_app_path,
-          codexAppPath: merged.codex_app_path,
-          codexSpecifiedAppPath: merged.codex_specified_app_path,
-          vscodeAppPath: merged.vscode_app_path,
-          windsurfAppPath: merged.windsurf_app_path,
-          kiroAppPath: merged.kiro_app_path,
-          cursorAppPath: merged.cursor_app_path,
-          codebuddyAppPath: merged.codebuddy_app_path,
-          codebuddyCnAppPath: merged.codebuddy_cn_app_path,
-          qoderAppPath: merged.qoder_app_path,
-          traeAppPath: merged.trae_app_path,
-          workbuddyAppPath: merged.workbuddy_app_path,
-          zedAppPath: merged.zed_app_path,
-          opencodeSyncOnSwitch: merged.opencode_sync_on_switch,
-          opencodeAuthOverwriteOnSwitch: merged.opencode_auth_overwrite_on_switch,
-          ghcpOpencodeSyncOnSwitch: merged.ghcp_opencode_sync_on_switch,
-          ghcpOpencodeAuthOverwriteOnSwitch: merged.ghcp_opencode_auth_overwrite_on_switch,
-          ghcpLaunchOnSwitch: merged.ghcp_launch_on_switch,
-          openclawAuthOverwriteOnSwitch: merged.openclaw_auth_overwrite_on_switch,
-          codexLaunchOnSwitch: merged.codex_launch_on_switch,
-          codexRestartSpecifiedAppOnSwitch: merged.codex_restart_specified_app_on_switch,
-          codexLocalAccessEntryVisible: merged.codex_local_access_entry_visible,
-          antigravityDualSwitchNoRestartEnabled: merged.antigravity_dual_switch_no_restart_enabled,
-          autoSwitchEnabled: merged.auto_switch_enabled,
-          autoSwitchThreshold: merged.auto_switch_threshold,
-          autoSwitchCreditsEnabled: merged.auto_switch_credits_enabled,
-          autoSwitchCreditsThreshold: merged.auto_switch_credits_threshold,
-          autoSwitchScopeMode: merged.auto_switch_scope_mode,
-          autoSwitchSelectedGroupIds: merged.auto_switch_selected_group_ids,
-          autoSwitchAccountScopeMode: merged.auto_switch_account_scope_mode,
-          autoSwitchSelectedAccountIds: merged.auto_switch_selected_account_ids,
-          codexAutoSwitchEnabled: merged.codex_auto_switch_enabled,
-          codexAutoSwitchPrimaryThreshold: merged.codex_auto_switch_primary_threshold,
-          codexAutoSwitchSecondaryThreshold: merged.codex_auto_switch_secondary_threshold,
-          codexAutoSwitchAccountScopeMode: merged.codex_auto_switch_account_scope_mode,
-          codexAutoSwitchSelectedAccountIds: merged.codex_auto_switch_selected_account_ids,
-          quotaAlertEnabled: merged.quota_alert_enabled,
-          quotaAlertThreshold: merged.quota_alert_threshold,
-          codexQuotaAlertEnabled: merged.codex_quota_alert_enabled,
-          codexQuotaAlertThreshold: merged.codex_quota_alert_threshold,
-          codexQuotaAlertPrimaryThreshold: merged.codex_quota_alert_primary_threshold,
-          codexQuotaAlertSecondaryThreshold: merged.codex_quota_alert_secondary_threshold,
-          ghcpQuotaAlertEnabled: merged.ghcp_quota_alert_enabled,
-          ghcpQuotaAlertThreshold: merged.ghcp_quota_alert_threshold,
-          windsurfQuotaAlertEnabled: merged.windsurf_quota_alert_enabled,
-          windsurfQuotaAlertThreshold: merged.windsurf_quota_alert_threshold,
-          kiroQuotaAlertEnabled: merged.kiro_quota_alert_enabled,
-          kiroQuotaAlertThreshold: merged.kiro_quota_alert_threshold,
-          cursorQuotaAlertEnabled: merged.cursor_quota_alert_enabled,
-          cursorQuotaAlertThreshold: merged.cursor_quota_alert_threshold,
-          geminiQuotaAlertEnabled: merged.gemini_quota_alert_enabled,
-          geminiQuotaAlertThreshold: merged.gemini_quota_alert_threshold,
-          codebuddyQuotaAlertEnabled: merged.codebuddy_quota_alert_enabled,
-          codebuddyQuotaAlertThreshold: merged.codebuddy_quota_alert_threshold,
-          codebuddyCnQuotaAlertEnabled: merged.codebuddy_cn_quota_alert_enabled,
-          codebuddyCnQuotaAlertThreshold: merged.codebuddy_cn_quota_alert_threshold,
-          qoderQuotaAlertEnabled: merged.qoder_quota_alert_enabled,
-          qoderQuotaAlertThreshold: merged.qoder_quota_alert_threshold,
-          traeQuotaAlertEnabled: merged.trae_quota_alert_enabled,
-          traeQuotaAlertThreshold: merged.trae_quota_alert_threshold,
-          workbuddyQuotaAlertEnabled: merged.workbuddy_quota_alert_enabled,
-          workbuddyQuotaAlertThreshold: merged.workbuddy_quota_alert_threshold,
-          zedQuotaAlertEnabled: merged.zed_quota_alert_enabled,
-          zedQuotaAlertThreshold: merged.zed_quota_alert_threshold,
-        });
-        window.dispatchEvent(new Event('config-updated'));
-      } catch (err) {
+      const current = configRef.current;
+      if (!current) return;
+      const optimisticConfig = { ...current, ...updates };
+      configRef.current = optimisticConfig;
+      setConfig(optimisticConfig);
+      setError(null);
+      const saveVersion = configSaveVersionRef.current + 1;
+      configSaveVersionRef.current = saveVersion;
+
+      const operation = configSaveQueueRef.current.then(async () => {
+        const latest = await invoke<GeneralConfig>('get_general_config');
+        const merged = { ...latest, ...updates };
+        await invoke('patch_general_config', { updates });
+        if (saveVersion === configSaveVersionRef.current) {
+          configRef.current = merged;
+          setConfig(merged);
+        }
+        window.dispatchEvent(new CustomEvent('config-updated', { detail: configSaveQueueRef }));
+      }).catch((err) => {
         console.error('Failed to save config:', err);
         setError(t('quickSettings.error.saveFailed', {
           error: String(err),
           defaultValue: '保存配置失败：{{error}}',
         }));
-      } finally {
-        setSaving(false);
-      }
+        if (saveVersion === configSaveVersionRef.current) {
+          void loadConfig();
+        }
+      });
+
+      configSaveQueueRef.current = operation;
+      await operation;
     },
-    [config, saving]
+    [t]
   );
 
-  const handlePickAppPath = async (
-    target:
-      | 'antigravity'
-      | 'codex'
-      | 'vscode'
-      | 'windsurf'
-      | 'kiro'
-      | 'cursor'
-      | 'codebuddy'
-      | 'codebuddy_cn'
-      | 'qoder'
-      | 'trae'
-      | 'workbuddy'
-      | 'zed',
-  ) => {
+  const handlePickAppPath = async (target: AppPathTarget) => {
     try {
       const selected = await open({ multiple: false, directory: false });
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (!path || !config) return;
 
-      const key =
-        target === 'antigravity'
-          ? 'antigravity_app_path'
-          : target === 'codex'
-            ? 'codex_app_path'
-            : target === 'vscode'
-              ? 'vscode_app_path'
-              : target === 'windsurf'
-                ? 'windsurf_app_path'
-                : target === 'cursor'
-                  ? 'cursor_app_path'
-                  : target === 'codebuddy'
-                    ? 'codebuddy_app_path'
-                    : target === 'codebuddy_cn'
-                      ? 'codebuddy_cn_app_path'
-                    : target === 'qoder'
-                      ? 'qoder_app_path'
-                    : target === 'trae'
-                      ? 'trae_app_path'
-                    : target === 'workbuddy'
-                      ? 'workbuddy_app_path'
-                    : target === 'zed'
-                      ? 'zed_app_path'
-                      : 'kiro_app_path';
-
-      saveConfig({ [key]: path });
+      setAppLaunchCandidates([]);
+      saveConfig({ [getAppPathKeyForTarget(target)]: path });
     } catch (err) {
       console.error('Failed to pick path:', err);
       setError(t('quickSettings.error.pickPathFailed', {
@@ -964,51 +1016,38 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     }
   };
 
-  const handleResetAppPath = async (
-    target:
-      | 'antigravity'
-      | 'codex'
-      | 'vscode'
-      | 'windsurf'
-      | 'kiro'
-      | 'cursor'
-      | 'codebuddy'
-      | 'codebuddy_cn'
-      | 'qoder'
-      | 'trae'
-      | 'workbuddy'
-      | 'zed',
-  ) => {
+  const handleResetAppPath = async (target: AppPathTarget) => {
     if (pathDetecting) return;
+    if (isWindows) {
+      setPathDetecting(true);
+      setError(null);
+      try {
+        const candidates = await invoke<AppLaunchCandidate[]>('scan_app_launch_targets', {
+          app: target,
+        });
+        setAppLaunchCandidates(candidates);
+        if (candidates.length === 0) {
+          setError(
+            t('appPath.missing.scanEmpty'),
+          );
+        }
+      } catch (err) {
+        console.error('Failed to scan app launch targets:', err);
+        setError(t('quickSettings.error.resetPathFailed', {
+          error: String(err),
+          defaultValue: '重置路径失败：{{error}}',
+        }));
+      } finally {
+        setPathDetecting(false);
+      }
+      return;
+    }
     setPathDetecting(true);
+    setError(null);
     try {
       const detected = await invoke<string | null>('detect_app_path', { app: target, force: true });
-      const path = detected || '';
-      const key =
-        target === 'antigravity'
-          ? 'antigravity_app_path'
-          : target === 'codex'
-            ? 'codex_app_path'
-            : target === 'vscode'
-              ? 'vscode_app_path'
-              : target === 'windsurf'
-                ? 'windsurf_app_path'
-                : target === 'cursor'
-                  ? 'cursor_app_path'
-                  : target === 'codebuddy'
-                    ? 'codebuddy_app_path'
-                    : target === 'codebuddy_cn'
-                      ? 'codebuddy_cn_app_path'
-                    : target === 'qoder'
-                      ? 'qoder_app_path'
-                    : target === 'trae'
-                      ? 'trae_app_path'
-                    : target === 'workbuddy'
-                      ? 'workbuddy_app_path'
-                    : target === 'zed'
-                      ? 'zed_app_path'
-                      : 'kiro_app_path';
-      saveConfig({ [key]: path });
+      setAppLaunchCandidates([]);
+      saveConfig({ [getAppPathKeyForTarget(target)]: detected || '' });
     } catch (err) {
       console.error('Failed to reset path:', err);
       setError(t('quickSettings.error.resetPathFailed', {
@@ -1018,6 +1057,11 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     } finally {
       setPathDetecting(false);
     }
+  };
+
+  const handleSelectAppLaunchCandidate = (target: AppPathTarget, candidate: AppLaunchCandidate) => {
+    setError(null);
+    saveConfig({ [getAppPathKeyForTarget(target)]: candidate.target });
   };
 
   const handlePickCodexSpecifiedAppPath = async () => {
@@ -1051,37 +1095,88 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   }, [openingCodexConfig, t]);
 
   const getTitle = () => {
+    if (type === 'workbuddy_ai') return t('settings.general.workbuddyAiSettingsTitle');
     const platformLabel = (() => {
       switch (type) {
         case 'antigravity':
           return 'Antigravity';
         case 'codex':
           return 'Codex';
+        case 'claude':
+          return 'Claude';
         case 'github_copilot':
           return 'GitHub Copilot';
         case 'windsurf':
-          return 'Windsurf';
+          return 'Devin';
         case 'kiro':
           return 'Kiro';
         case 'cursor':
           return 'Cursor';
-        case 'gemini':
-          return 'Gemini Cli';
+        case 'grok':
+          return 'Grok CLI';
         case 'codebuddy':
           return 'CodeBuddy';
         case 'codebuddy_cn':
           return 'CodeBuddy CN';
         case 'qoder':
           return 'Qoder';
+        case 'qoder_cn':
+          return 'Qoder CN';
+        case 'zcode':
+          return 'ZCode';
+        case 't3code':
+          return 'T3 Code';
+        case 'orca':
+          return 'Orca';
         case 'trae':
           return 'Trae';
+        case 'trae_solo':
+          return t('nav.traeSolo');
+        case 'trae_cn':
+          return 'Trae CN';
+        case 'trae_solo_cn':
+          return t('nav.traeSoloCn');
         case 'workbuddy':
           return 'WorkBuddy';
+        case 'minimaxcode':
+          return 'MiniMax Code';
         case 'zed':
           return 'Zed';
       }
     })();
     return `${platformLabel} ${t('nav.settings', '设置')}`;
+  };
+
+  const getSessionSharingPlatformLabel = () => {
+    switch (type) {
+      case 'codebuddy_cn':
+        return 'CodeBuddy CN';
+      case 'trae':
+        return 'Trae';
+      case 'trae_solo':
+        return t('nav.traeSolo');
+      case 'trae_cn':
+        return 'Trae CN';
+      case 'trae_solo_cn':
+        return t('nav.traeSoloCn');
+      default:
+        return '';
+    }
+  };
+
+  const getSessionSharingEnabled = () => {
+    if (!config) return false;
+    // Trae-series session sharing is disabled this release.
+    if (type === 'codebuddy_cn') {
+      return config.codebuddy_cn_share_sessions_on_switch ?? false;
+    }
+    return false;
+  };
+
+  const saveSessionSharingEnabled = (enabled: boolean) => {
+    if (type === 'codebuddy_cn') {
+      saveConfig({ codebuddy_cn_share_sessions_on_switch: enabled });
+    }
   };
 
   const getRefreshKey = (): keyof GeneralConfig => {
@@ -1092,6 +1187,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     switch (t) {
       case 'codex':
         return 'codex_quota_alert_enabled';
+      case 'claude':
+        return 'claude_quota_alert_enabled';
       case 'github_copilot':
         return 'ghcp_quota_alert_enabled';
       case 'windsurf':
@@ -1100,18 +1197,28 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'kiro_quota_alert_enabled';
       case 'cursor':
         return 'cursor_quota_alert_enabled';
-      case 'gemini':
-        return 'gemini_quota_alert_enabled';
+      case 'grok':
+        return 'grok_quota_alert_enabled';
       case 'codebuddy':
         return 'codebuddy_quota_alert_enabled';
       case 'codebuddy_cn':
         return 'codebuddy_cn_quota_alert_enabled';
       case 'qoder':
         return 'qoder_quota_alert_enabled';
+      case 'qoder_cn':
+        return 'qoder_cn_quota_alert_enabled';
       case 'trae':
         return 'trae_quota_alert_enabled';
+      case 'trae_solo':
+        return 'trae_solo_quota_alert_enabled';
+      case 'trae_cn':
+        return 'trae_cn_quota_alert_enabled';
+      case 'trae_solo_cn':
+        return 'trae_solo_cn_quota_alert_enabled';
       case 'workbuddy':
         return 'workbuddy_quota_alert_enabled';
+      case 'minimaxcode':
+        return 'minimax_code_quota_alert_enabled';
       case 'zed':
         return 'zed_quota_alert_enabled';
       default:
@@ -1123,6 +1230,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     switch (t) {
       case 'codex':
         return 'codex_quota_alert_threshold';
+      case 'claude':
+        return 'claude_quota_alert_threshold';
       case 'github_copilot':
         return 'ghcp_quota_alert_threshold';
       case 'windsurf':
@@ -1131,18 +1240,28 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'kiro_quota_alert_threshold';
       case 'cursor':
         return 'cursor_quota_alert_threshold';
-      case 'gemini':
-        return 'gemini_quota_alert_threshold';
+      case 'grok':
+        return 'grok_quota_alert_threshold';
       case 'codebuddy':
         return 'codebuddy_quota_alert_threshold';
       case 'codebuddy_cn':
         return 'codebuddy_cn_quota_alert_threshold';
       case 'qoder':
         return 'qoder_quota_alert_threshold';
+      case 'qoder_cn':
+        return 'qoder_cn_quota_alert_threshold';
       case 'trae':
         return 'trae_quota_alert_threshold';
+      case 'trae_solo':
+        return 'trae_solo_quota_alert_threshold';
+      case 'trae_cn':
+        return 'trae_cn_quota_alert_threshold';
+      case 'trae_solo_cn':
+        return 'trae_solo_cn_quota_alert_threshold';
       case 'workbuddy':
         return 'workbuddy_quota_alert_threshold';
+      case 'minimaxcode':
+        return 'minimax_code_quota_alert_threshold';
       case 'zed':
         return 'zed_quota_alert_threshold';
       default:
@@ -1156,6 +1275,8 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'codex':
         return t('quickSettings.codexRefreshInterval', '配额自动刷新');
+      case 'claude':
+        return t('quickSettings.claudeRefreshInterval', '配额自动刷新');
       case 'github_copilot':
         return t('quickSettings.ghcpRefreshInterval', '配额自动刷新');
       case 'windsurf':
@@ -1164,32 +1285,46 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return t('quickSettings.kiroRefreshInterval', '配额自动刷新');
       case 'cursor':
         return t('quickSettings.cursorRefreshInterval', '配额自动刷新');
-      case 'gemini':
-        return t('quickSettings.geminiRefreshInterval', '配额自动刷新');
+      case 'grok':
+        return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'codebuddy':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'codebuddy_cn':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'qoder':
+      case 'qoder_cn':
+        return t('quickSettings.refreshInterval', '配额自动刷新');
+      case 'zcode':
+      case 't3code':
+      case 'orca':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'trae':
+      case 'trae_solo':
+      case 'trae_cn':
+      case 'trae_solo_cn':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'workbuddy':
+        return t('quickSettings.refreshInterval', '配额自动刷新');
+      case 'minimaxcode':
         return t('quickSettings.refreshInterval', '配额自动刷新');
       case 'zed':
         return t('quickSettings.refreshInterval', '配额自动刷新');
     }
   };
 
-  const showAppPathSection = type !== 'gemini';
+  const antigravityLaunchOnSwitch = config?.antigravity_launch_on_switch ?? true;
 
   const getAppPath = (): string => {
     if (!config) return '';
     switch (type) {
       case 'antigravity':
-        return config.antigravity_app_path;
+        return antigravityPathTarget === 'antigravity'
+          ? config.antigravity_legacy_app_path
+          : config.antigravity_app_path;
       case 'codex':
         return config.codex_app_path;
+      case 'claude':
+        return config.claude_app_path;
       case 'github_copilot':
         return config.vscode_app_path;
       case 'windsurf':
@@ -1198,7 +1333,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return config.kiro_app_path;
       case 'cursor':
         return config.cursor_app_path;
-      case 'gemini':
+      case 'grok':
         return '';
       case 'codebuddy':
         return config.codebuddy_app_path;
@@ -1206,10 +1341,26 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return config.codebuddy_cn_app_path;
       case 'qoder':
         return config.qoder_app_path;
+      case 'qoder_cn':
+        return config.qoder_cn_app_path;
+      case 'zcode':
+        return config.zcode_app_path || '';
+      case 't3code':
+        return config.t3code_app_path || '';
+      case 'orca':
+        return config.orca_app_path || '';
       case 'trae':
         return config.trae_app_path;
+      case 'trae_solo':
+        return config.trae_solo_app_path;
+      case 'trae_cn':
+        return config.trae_cn_app_path;
+      case 'trae_solo_cn':
+        return config.trae_solo_cn_app_path;
       case 'workbuddy':
         return config.workbuddy_app_path;
+      case 'minimaxcode':
+        return config.minimax_code_app_path;
       case 'zed':
         return config.zed_app_path;
       default:
@@ -1220,52 +1371,60 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   const getAppPathLabel = () => {
     switch (type) {
       case 'antigravity':
-        return t('quickSettings.antigravity.appPath', '启动路径');
+        return t('antigravityLaunch.pathLabel');
       case 'codex':
         return t('quickSettings.codex.appPath', '启动路径');
+      case 'claude':
+        return t('quickSettings.claude.appPath', 'Claude 启动路径');
       case 'github_copilot':
         return t('quickSettings.githubCopilot.appPath', 'VS Code 路径');
       case 'windsurf':
-        return t('quickSettings.windsurf.appPath', 'Windsurf 路径');
+        return t('quickSettings.windsurf.appPath', 'Devin 路径');
       case 'kiro':
         return t('quickSettings.kiro.appPath', 'Kiro 路径');
       case 'cursor':
         return t('quickSettings.cursor.appPath', 'Cursor 路径');
-      case 'gemini':
-        return t('quickSettings.gemini.appPath', 'Gemini Cli 路径');
+      case 'grok':
+        return t('quickSettings.grok.appPath', 'Grok CLI 路径');
       case 'codebuddy':
         return t('quickSettings.codebuddy.appPath', 'CodeBuddy 路径');
       case 'codebuddy_cn':
         return t('quickSettings.codebuddyCn.appPath', 'CodeBuddy CN 路径');
       case 'qoder':
-        return t('quickSettings.qoder.appPath', 'Qoder 路径');
+        return t('appPath.missing.pathLabel', { app: t('qoder.clientTarget.ide') });
+      case 'qoder_cn':
+        return t('settings.general.qoderCnAppPath', 'Qoder CN 启动路径');
+      case 'zcode':
+        return t('quickSettings.zcode.appPath', 'ZCode 启动路径');
+      case 't3code':
+        return t('settings.general.t3codeAppPath');
+      case 'orca':
+        return t('settings.general.orcaAppPath');
       case 'trae':
         return t('quickSettings.trae.appPath', 'Trae 路径');
+      case 'trae_solo':
+        return t('quickSettings.traeSolo.appPath', 'TraeWork 路径');
+      case 'trae_cn':
+        return t('quickSettings.traeCn.appPath', 'Trae CN 路径');
+      case 'trae_solo_cn':
+        return t('quickSettings.traeSoloCn.appPath', 'TraeWork CN 路径');
       case 'workbuddy':
-        return t('quickSettings.workbuddy.appPath', 'WorkBuddy 路径');
+        return t('settings.general.workbuddyAppPath');
+      case 'minimaxcode':
+        return t('quickSettings.minimaxCode.appPath', 'MiniMax Code 路径');
       case 'zed':
         return t('quickSettings.zed.appPath', 'Zed 路径');
     }
   };
 
-  const getAppTarget = ():
-    | 'antigravity'
-    | 'codex'
-    | 'vscode'
-    | 'windsurf'
-    | 'kiro'
-    | 'cursor'
-    | 'codebuddy'
-    | 'codebuddy_cn'
-    | 'qoder'
-    | 'trae'
-    | 'workbuddy'
-    | 'zed' => {
+  const getAppTarget = (): AppPathTarget | undefined => {
     switch (type) {
       case 'antigravity':
-        return 'antigravity';
+        return antigravityAppPathTarget(antigravityPathTarget);
       case 'codex':
         return 'codex';
+      case 'claude':
+        return 'claude';
       case 'github_copilot':
         return 'vscode';
       case 'windsurf':
@@ -1274,28 +1433,63 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
         return 'kiro';
       case 'cursor':
         return 'cursor';
-      case 'gemini':
-        return 'antigravity';
+      case 'grok':
+      case 'workbuddy_ai':
+        return undefined;
       case 'codebuddy':
         return 'codebuddy';
       case 'codebuddy_cn':
         return 'codebuddy_cn';
       case 'qoder':
         return 'qoder';
+      case 'qoder_cn':
+        return 'qoder_cn';
+      case 'zcode':
+        return 'zcode';
+      case 't3code':
+        return 't3code';
+      case 'orca':
+        return 'orca';
       case 'trae':
         return 'trae';
+      case 'trae_solo':
+        return 'trae_solo';
+      case 'trae_cn':
+        return 'trae_cn';
+      case 'trae_solo_cn':
+        return 'trae_solo_cn';
       case 'workbuddy':
         return 'workbuddy';
+      case 'minimaxcode':
+        return 'minimaxcode';
       case 'zed':
         return 'zed';
     }
   };
 
+  const appTarget = getAppTarget();
+
+  const workbuddySessionSharing = type === 'workbuddy_ai'
+    ? {
+      key: 'workbuddy_ai_share_sessions_on_switch',
+      label: 'settings.general.workbuddyAiShareSessionsOnSwitch',
+      description: 'settings.general.workbuddyAiShareSessionsOnSwitchDesc',
+      defaultEnabled: true,
+    } as const
+    : {
+      key: 'workbuddy_share_sessions_on_switch',
+      label: 'settings.general.workbuddyShareSessionsOnSwitch',
+      description: 'settings.general.workbuddyShareSessionsOnSwitchDesc',
+      defaultEnabled: false,
+    } as const;
+
   const refreshValue = config ? (config[getRefreshKey()] as number) : 10;
   const isPreset = refreshPresets.includes(String(refreshValue));
   const showRefreshInput = refreshEditing;
   const currentAccountRefreshPlatform = getCurrentAccountRefreshPlatformForType(type);
-  const currentAccountRefreshValue = currentAccountRefreshMap[currentAccountRefreshPlatform] ?? 1;
+  const currentAccountRefreshValue = currentAccountRefreshPlatform
+    ? (currentAccountRefreshMap[currentAccountRefreshPlatform] ?? 1)
+    : 1;
   const isCurrentAccountRefreshAllowed = refreshValue > 0;
   const currentAccountRefreshDisplayValue = isCurrentAccountRefreshAllowed
     ? String(currentAccountRefreshValue)
@@ -1333,6 +1527,9 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   const codexAutoSwitchSecondaryThresholdValue = config
     ? Number(config.codex_auto_switch_secondary_threshold)
     : 20;
+  const agWindowThresholdsEnabled = config?.auto_switch_window_thresholds_enabled ?? false;
+  const agFiveHourThresholdValue = Number(config?.auto_switch_five_hour_threshold ?? 5);
+  const agWeeklyThresholdValue = Number(config?.auto_switch_weekly_threshold ?? 5);
   const codexQuotaAlertPrimaryThresholdValue = config
     ? Number(config.codex_quota_alert_primary_threshold)
     : 20;
@@ -1347,6 +1544,34 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     config?.codex_auto_switch_account_scope_mode,
   );
   const codexAutoSwitchSelectedAccountIds = config?.codex_auto_switch_selected_account_ids ?? [];
+
+  // Drop stale selected-ID lists when scope is "all accounts" (runtime already ignores them).
+  useEffect(() => {
+    if (!config) return;
+    if (
+      type === 'codex' &&
+      codexAutoSwitchAccountScopeMode === AUTO_SWITCH_SCOPE_ALL_ACCOUNTS &&
+      codexAutoSwitchSelectedAccountIds.length > 0
+    ) {
+      void saveConfig({ codex_auto_switch_selected_account_ids: [] });
+      return;
+    }
+    if (
+      type === 'antigravity' &&
+      autoSwitchAccountScopeMode === AUTO_SWITCH_SCOPE_ALL_ACCOUNTS &&
+      autoSwitchSelectedAccountIds.length > 0
+    ) {
+      void saveConfig({ auto_switch_selected_account_ids: [] });
+    }
+  }, [
+    autoSwitchAccountScopeMode,
+    autoSwitchSelectedAccountIds.length,
+    codexAutoSwitchAccountScopeMode,
+    codexAutoSwitchSelectedAccountIds.length,
+    config,
+    saveConfig,
+    type,
+  ]);
 
   const handleRefreshSelectChange = (val: string) => {
     if (val === 'custom') {
@@ -1371,14 +1596,18 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     setRefreshEditing(false);
   };
 
+  useEffect(() => {
+    const reload = () => setCurrentAccountRefreshMap(loadCurrentAccountRefreshMinutesMap());
+    window.addEventListener(CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT, reload);
+    reload();
+    return () => window.removeEventListener(CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT, reload);
+  }, []);
+
   const saveCurrentAccountRefresh = (minutes: number) => {
-    setCurrentAccountRefreshMap((prev) => {
-      const next = saveCurrentAccountRefreshMinutesMap({
-        ...prev,
-        [currentAccountRefreshPlatform]: minutes,
-      });
-      window.dispatchEvent(new Event('config-updated'));
-      return next;
+    if (!currentAccountRefreshPlatform) return;
+    saveCurrentAccountRefreshMinutesMap({
+      ...loadCurrentAccountRefreshMinutesMap(),
+      [currentAccountRefreshPlatform]: minutes,
     });
   };
 
@@ -1539,6 +1768,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
   /** 共用的配额预警 enable + threshold 控件 */
   const renderQuotaAlertControls = () => {
     const isCodexAlert = type === 'codex';
+    const isGrokAlert = type === 'grok';
     return (
       <>
         <div className="qs-row" style={{ marginTop: type === 'antigravity' ? 10 : 0 }}>
@@ -1566,7 +1796,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                 <div className="qs-row">
                   <div className="qs-row-label">
                     <span>
-                      primary_window ({t('codex.quota.hourly', '5小时配额')}) {t('quickSettings.quotaAlert.threshold', '预警阈值')}
+                      {t('codex.thresholds.shortCycle')} {t('quickSettings.quotaAlert.threshold', '预警阈值')}
                     </span>
                   </div>
                   <div className="qs-row-control">
@@ -1610,13 +1840,13 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                 </div>
 
                 <div className="qs-hint" style={{ marginTop: 0, marginBottom: 4 }}>
-                  {t('quickSettings.codexWindow.orDivider', 'OR（命中任一即触发）')}
+                  {t('quickSettings.codexWindow.orDivider')}
                 </div>
 
                 <div className="qs-row">
                   <div className="qs-row-label">
                     <span>
-                      secondary_window ({t('codex.quota.weekly', '周配额')}) {t('quickSettings.quotaAlert.threshold', '预警阈值')}
+                      {t('codex.thresholds.weekly')} {t('quickSettings.quotaAlert.threshold', '预警阈值')}
                     </span>
                   </div>
                   <div className="qs-row-control">
@@ -1686,41 +1916,46 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       <span className="qs-input-unit">%</span>
                     </div>
                   ) : (
-                    <select
-                      className="qs-select"
+                    <SingleSelectDropdown
+                      className="qs-dropdown"
                       value={String(quotaAlertThresholdValue)}
-                      onChange={(e) => handleQuotaAlertThresholdSelectChange(e.target.value)}
-                    >
-                      {!isQuotaAlertThresholdPreset && (
-                        <option value={String(quotaAlertThresholdValue)}>
-                          {quotaAlertThresholdValue}%
-                        </option>
-                      )}
-                      <option value="0">0%</option>
-                      <option value="20">20%</option>
-                      <option value="40">40%</option>
-                      <option value="60">60%</option>
-                      <option value="custom">{t('quickSettings.customInput', '自定义')}</option>
-                    </select>
+                      ariaLabel={t('quickSettings.quotaAlert.threshold', '预警阈值')}
+                      options={[
+                        ...(!isQuotaAlertThresholdPreset
+                          ? [{ value: String(quotaAlertThresholdValue), label: `${quotaAlertThresholdValue}%` }]
+                          : []),
+                        { value: '0', label: '0%' },
+                        { value: '20', label: '20%' },
+                        { value: '40', label: '40%' },
+                        { value: '60', label: '60%' },
+                        { value: 'custom', label: t('quickSettings.customInput', '自定义') },
+                      ]}
+                      onChange={handleQuotaAlertThresholdSelectChange}
+                    />
                   )}
                 </div>
               </div>
             )}
             <div className="qs-hint" style={{ marginTop: 6 }}>
-              {t(
-                'quickSettings.quotaAlert.hint',
-                '当当前账号任意模型配额低于阈值时，发送原生通知并在页面提示快捷切号。'
-              )}
+              {isGrokAlert
+                ? t(
+                    'grok.quotaAlert.hint',
+                    '当当前账号任意配额项低于阈值时，发送原生通知并在页面提示快捷切号。',
+                  )
+                : t(
+                    'quickSettings.quotaAlert.hint',
+                    '当当前账号任意模型配额低于阈值时，发送原生通知并在页面提示快捷切号。',
+                  )}
               {isCodexAlert && (
                 <>
                   <div>
-                    {t(
-                      'quickSettings.codexWindow.primaryWindowMeaning',
-                      'primary_window 一般指 5 小时配额；免费用户下 primary_window 可能对应周配额，不同订阅可能不同。'
-                    )}
+                    {t('codex.thresholds.windowHint')}
                   </div>
                   <div>
-                    {`primary_window <= ${codexQuotaAlertPrimaryThresholdValue}% OR secondary_window <= ${codexQuotaAlertSecondaryThresholdValue}%`}
+                    {t('codex.thresholds.rule', {
+                      shortCycle: codexQuotaAlertPrimaryThresholdValue,
+                      weekly: codexQuotaAlertSecondaryThresholdValue,
+                    })}
                   </div>
                 </>
               )}
@@ -1736,9 +1971,20 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
     persistCodexCodeReviewQuotaVisible(checked);
   };
 
+  const handleCodexAdditionalQuotaToggle = (checked: boolean) => {
+    setCodexShowAdditionalQuota(checked);
+    persistCodexAdditionalQuotaVisible(checked);
+  };
+
+  const handleCodexPlanBadgeStyleChange = (style: CodexPlanBadgeStyle) => {
+    setCodexPlanBadgeStyle(style);
+    persistCodexPlanBadgeStyle(style);
+  };
+
+  const proxyPlatform = getPlatformProxyId(type);
   const overlayContent = isOpen ? (
-    <div className="qs-overlay" onClick={(e) => { if (e.target === e.currentTarget) setIsOpen(false); }}>
-      <div className="qs-modal" ref={modalRef}>
+    <div className="qs-overlay">
+      <div className={`qs-modal qs-modal--${type}`} ref={modalRef}>
         <div className="qs-header">
           <span className="qs-title">{getTitle()}</span>
           <button className="qs-close" onClick={() => setIsOpen(false)} aria-label={t('common.close')}>
@@ -1756,8 +2002,118 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
           </div>
         )}
 
+        {!config && !error && (
+          <div className="qs-loading" role="status" aria-live="polite">
+            <span className="loading-spinner" aria-hidden="true" />
+            <span>{t('common.loading', '加载中...')}</span>
+          </div>
+        )}
+
         {config && (
           <div className="qs-body">
+            {proxyPlatform && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <span>{t('proxyManagement.platformProxy')}</span>
+                </div>
+                <PlatformProxySettings key={proxyPlatform} platform={proxyPlatform} />
+              </div>
+            )}
+            {type === 'grok' && (
+              <div className="qs-section">
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <span>
+                      {t(
+                        'quickSettings.grok.syncOfficialAuthOnSwitch',
+                        '切号同步官方登录',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={config.grok_sync_official_auth_on_switch}
+                        onChange={(event) =>
+                          saveConfig({
+                            grok_sync_official_auth_on_switch: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t(
+                    'quickSettings.grok.syncOfficialAuthOnSwitchDesc',
+                    '开启后，默认实例切换 OAuth 账号会写入官方 ~/.grok/auth.json；关闭时使用独立 GROK_HOME。API Key 和多开实例不改写官方登录。',
+                  )}
+                </div>
+                <div className="qs-row" style={{ marginTop: 8 }}>
+                  <div className="qs-row-label">
+                    <span>
+                      {t(
+                        'settings.general.grokOpencodeAuthOverwrite',
+                        '切换 Grok 时覆盖 OpenCode 登录信息',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.grok_opencode_auth_overwrite_on_switch)}
+                        onChange={(event) =>
+                          saveConfig(
+                            event.target.checked
+                              ? { grok_opencode_auth_overwrite_on_switch: true }
+                              : {
+                                  grok_opencode_auth_overwrite_on_switch: false,
+                                  grok_opencode_sync_on_switch: false,
+                                },
+                          )
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <span>
+                      {t(
+                        'settings.general.grokOpencodeRestart',
+                        '切换 Grok 时自动重启 OpenCode',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.grok_opencode_sync_on_switch)}
+                        disabled={!config.grok_opencode_auth_overwrite_on_switch}
+                        onChange={(event) =>
+                          saveConfig({ grok_opencode_sync_on_switch: event.target.checked })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
+            {type === 'codex' && config && (
+              <div className="qs-section">
+                <CodexRefreshPlanScopeControl value={config.codex_auto_refresh_plan_types}
+                  onChange={(value) => void saveConfig({ codex_auto_refresh_plan_types: value })} />
+                <CodexRequestPayloadSetting />
+                <CodexProxyDirectHosts />
+                <CodexAppEnhancementSettings variant="quick" onError={setError} />
+              </div>
+            )}
             {type === 'codex' && (
               <div className="qs-section">
                 <div className="qs-row">
@@ -1789,9 +2145,248 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     '仅控制 Codex 总览中的 API 服务入口显示，不会停止本地 API 服务；关闭后可在这里重新打开。',
                   )}
                 </div>
+                <div className="qs-row" style={{ marginTop: 8 }}>
+                  <div className="qs-row-label">
+                    <Gauge size={15} />
+                    <span>
+                      {t(
+                        'settings.general.codexAppUiInjection',
+                        '显示 API 服务额度',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.codex_app_ui_injection_enabled)}
+                        onChange={(event) =>
+                          saveConfig({
+                            codex_app_ui_injection_enabled: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('settings.general.codexAppUiInjectionDesc')}
+                </div>
+                <div className="qs-row" style={{ marginTop: 8 }}>
+                  <div className="qs-row-label">
+                    <span>{t('settings.general.codexOAuthAppVersion', 'OAuth 客户端版本')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <input
+                      type="text"
+                      className="qs-path-input"
+                      value={config.codex_oauth_app_version || ''}
+                      placeholder={t('settings.general.codexOAuthAppVersionPlaceholder', {
+                        defaultValue: '留空使用 {{version}}',
+                        version: remoteCodexOAuthAppVersion || '26.820.60940',
+                      })}
+                      onChange={(event) =>
+                        saveConfig({ codex_oauth_app_version: event.target.value })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('settings.general.codexOAuthAppVersionDesc', {
+                    defaultValue: '留空跟随远端默认值 {{version}}；填写后仅覆盖 OAuth 授权链接中的版本字段。',
+                    version: remoteCodexOAuthAppVersion || '26.820.60940',
+                  })}
+                </div>
+                <div className="qs-codex-experimental-model">
+                  <div className="qs-row qs-row--top">
+                    <div className="qs-row-label">
+                      <Zap size={15} />
+                      <span>{t('codex.modelManagement.title')}</span>
+                    </div>
+                    <div className="qs-row-control">
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${
+                          codexModelManagementConfig?.experimental_model_catalog_enabled
+                            ? 'btn-outline'
+                            : 'btn-primary'
+                        }`}
+                        onClick={() => void toggleCodexModelManagement()}
+                        disabled={
+                          codexModelManagementLoading ||
+                          codexModelManagementSaving ||
+                          !codexModelManagementConfig ||
+                          (!codexModelManagementConfig.experimental_model_catalog_enabled &&
+                            !codexModelManagementConfig.experimental_model_catalog_available)
+                        }
+                      >
+                        {codexModelManagementSaving
+                          ? t('common.saving')
+                          : codexModelManagementConfig?.experimental_model_catalog_enabled
+                            ? t('codex.modelManagement.disable')
+                            : t('codex.modelManagement.enable')}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="qs-hint">
+                    {codexModelManagementConfig?.experimental_model_catalog_enabled
+                      ? t('codex.modelManagement.enabledDescription')
+                      : t('codex.modelManagement.disabledDescription')}
+                  </div>
+                  {!codexModelManagementConfig?.experimental_model_catalog_enabled &&
+                    codexModelManagementConfig?.experimental_model_catalog_unavailable_reason ===
+                      'catalog_conflict' && (
+                      <div className="qs-codex-quick-status error">
+                        {t('codex.experimentalModelCatalog.unavailable.catalogConflict')}
+                      </div>
+                    )}
+                  {codexModelManagementConfig?.experimental_model_catalog_enabled && (
+                    <>
+                      <CodexExperimentalModelEditor
+                        models={codexModelManagementModels}
+                        defaultModelId={codexModelManagementDefaultModelId}
+                        mode="summary"
+                        onChange={(models) => {
+                          setCodexModelManagementModels(models);
+                          setCodexModelManagementError(null);
+                          setCodexModelManagementNotice(null);
+                        }}
+                        onDefaultModelChange={(modelId) => {
+                          setCodexModelManagementDefaultModelId(modelId);
+                          setCodexModelManagementError(null);
+                          setCodexModelManagementNotice(null);
+                        }}
+                        onValidationChange={setCodexModelManagementModelsError}
+                        disabled={codexModelManagementSaving}
+                      />
+                      <div className="qs-codex-model-management-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void saveCodexManagedModels()}
+                          disabled={
+                            codexModelManagementSaving ||
+                            Boolean(codexModelManagementModelsError)
+                          }
+                        >
+                          {codexModelManagementSaving
+                            ? t('common.saving')
+                            : t('common.save')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {codexModelManagementError && (
+                    <div className="qs-codex-quick-status error">
+                      {codexModelManagementError}
+                    </div>
+                  )}
+                  {codexModelManagementNotice && (
+                    <div className="qs-codex-quick-status success">
+                      {codexModelManagementNotice}
+                    </div>
+                  )}
+                </div>
+                {isWindows && (
+                  <>
+                    <div className="qs-row" style={{ marginTop: 8 }}>
+                      <div className="qs-row-label">
+                        <Terminal size={15} />
+                        <span>{t('settings.general.codexSyncWsl', '同步 Codex 到 WSL')}</span>
+                      </div>
+                      <div className="qs-row-control">
+                        <label className="qs-switch">
+                          <input
+                            type="checkbox"
+                            checked={config.codex_sync_wsl}
+                            onChange={(e) =>
+                              saveConfig({ codex_sync_wsl: e.target.checked })
+                            }
+                          />
+                          <span className="qs-switch-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+                    <div className="qs-hint">
+                      {t(
+                        'settings.general.codexSyncWslDesc',
+                        '切换默认 Codex 账号后，同时写入 WSL 的 Codex 配置目录。',
+                      )}
+                    </div>
+                    {config.codex_sync_wsl && (
+                      <div className="qs-path-control" style={{ marginTop: 8 }}>
+                        <input
+                          type="text"
+                          className="qs-path-input"
+                          value={config.codex_wsl_config_dir}
+                          placeholder={t(
+                            'settings.general.codexWslConfigDirPlaceholder',
+                            '\\\\wsl.localhost\\Ubuntu-24.04\\home\\user\\.codex',
+                          )}
+                          onChange={(e) =>
+                            saveConfig({ codex_wsl_config_dir: e.target.value })
+                          }
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+                <CodexSshSyncSettingsControl variant="quick" />
+                <CodexContextManagementControl variant="quick" active={isOpen && type === 'codex'} />
+                <div className="qs-row" style={{ marginTop: 8 }}>
+                  <div className="qs-row-label">
+                    <Wallet size={15} />
+                    <span>
+                      {t(
+                        'settings.general.codexHideRelayQuota',
+                        '余额开关',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={!config.codex_hide_relay_quota}
+                        onChange={(e) =>
+                          saveConfig({
+                            codex_hide_relay_quota: !e.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t(
+                    'settings.general.codexHideRelayQuotaDesc',
+                    '关闭后，隐藏 Codex 中转站余额，并停止自动和手动余额查询。',
+                  )}
+                </div>
               </div>
             )}
 
+            {type === 't3code' && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <Settings size={15} />
+                  <span>{t('t3code.nativeSettings.sectionTitle')}</span>
+                </div>
+                <T3codeNativeSettingsPanel compact />
+              </div>
+            )}
+            {type === 'orca' && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <Settings size={15} />
+                  <span>{t('orca.nativeSettings.sectionTitle')}</span>
+                </div>
+                <OrcaNativeSettingsPanel compact />
+              </div>
+            )}
+            {type !== 't3code' && type !== 'orca' && type !== 'workbuddy_ai' && <>
             {/* ─── Refresh Interval ─── */}
             <div className="qs-section">
               <div className="qs-section-header">
@@ -1820,23 +2415,26 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     <span className="qs-input-unit">{t('settings.general.minutes')}</span>
                   </div>
                 ) : (
-                  <select
-                    className="qs-select"
+                  <SingleSelectDropdown
+                    className="qs-dropdown"
                     value={String(refreshValue)}
-                    onChange={(e) => handleRefreshSelectChange(e.target.value)}
-                  >
-                    {!isPreset && (
-                      <option value={String(refreshValue)}>
-                        {refreshValue} {t('settings.general.minutes')}
-                      </option>
-                    )}
-                    <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                    <option value="2">2 {t('settings.general.minutes')}</option>
-                    <option value="5">5 {t('settings.general.minutes')}</option>
-                    <option value="10">10 {t('settings.general.minutes')}</option>
-                    <option value="15">15 {t('settings.general.minutes')}</option>
-                    <option value="custom">{t('quickSettings.customInput', '自定义')}</option>
-                  </select>
+                    ariaLabel={getRefreshLabel()}
+                    options={[
+                      ...(!isPreset
+                        ? [{ value: String(refreshValue), label: `${refreshValue} ${t('settings.general.minutes')}` }]
+                        : []),
+                      { value: '-1', label: t('settings.general.autoRefreshDisabled') },
+                      { value: '2', label: `2 ${t('settings.general.minutes')}` },
+                      { value: '5', label: `5 ${t('settings.general.minutes')}` },
+                      { value: '10', label: `10 ${t('settings.general.minutes')}` },
+                      { value: '15', label: `15 ${t('settings.general.minutes')}` },
+                      { value: 'custom', label: t('quickSettings.customInput', '自定义') },
+                    ]}
+                    onChange={handleRefreshSelectChange}
+                  />
+                )}
+                {type === 'antigravity' && (
+                  <div className="qs-hint">{t('settings.general.antigravityAutoRefreshDesc')}</div>
                 )}
               </div>
             </div>
@@ -1870,35 +2468,34 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     <span className="qs-input-unit">{t('settings.general.minutes')}</span>
                   </div>
                 ) : (
-                  <select
-                    className="qs-select"
+                  <SingleSelectDropdown
+                    className="qs-dropdown"
                     value={currentAccountRefreshDisplayValue}
-                    onChange={(e) => handleCurrentAccountRefreshSelectChange(e.target.value)}
                     disabled={!isCurrentAccountRefreshAllowed}
-                  >
-                    {!isCurrentAccountRefreshAllowed && (
-                      <option value="-1">{t('settings.general.autoRefreshDisabled')}</option>
-                    )}
-                    {!isCurrentAccountRefreshPreset && (
-                      <option value={String(currentAccountRefreshValue)}>
-                        {currentAccountRefreshValue} {t('settings.general.minutes')}
-                      </option>
-                    )}
-                    <option value="1">1 {t('settings.general.minutes')}</option>
-                    <option value="2">2 {t('settings.general.minutes')}</option>
-                    <option value="5">5 {t('settings.general.minutes')}</option>
-                    <option value="10">10 {t('settings.general.minutes')}</option>
-                    <option value="15">15 {t('settings.general.minutes')}</option>
-                    <option value="custom">{t('quickSettings.customInput', '自定义')}</option>
-                  </select>
+                    ariaLabel={t('settings.general.currentAccountRefreshTitle')}
+                    options={[
+                      ...(!isCurrentAccountRefreshAllowed
+                        ? [{ value: '-1', label: t('settings.general.autoRefreshDisabled') }]
+                        : []),
+                      ...(!isCurrentAccountRefreshPreset
+                        ? [{ value: String(currentAccountRefreshValue), label: `${currentAccountRefreshValue} ${t('settings.general.minutes')}` }]
+                        : []),
+                      { value: '1', label: `1 ${t('settings.general.minutes')}` },
+                      { value: '2', label: `2 ${t('settings.general.minutes')}` },
+                      { value: '5', label: `5 ${t('settings.general.minutes')}` },
+                      { value: '10', label: `10 ${t('settings.general.minutes')}` },
+                      { value: '15', label: `15 ${t('settings.general.minutes')}` },
+                      { value: 'custom', label: t('quickSettings.customInput', '自定义') },
+                    ]}
+                    onChange={handleCurrentAccountRefreshSelectChange}
+                  />
                 )}
                 <div className="qs-hint" style={{ marginTop: 6 }}>
-                  {isCurrentAccountRefreshAllowed
-                    ? t('settings.general.currentAccountRefreshItemDesc')
-                    : t(
-                      'settings.general.currentAccountRefreshRequiresAutoRefresh',
-                      '需先开启“配额自动刷新”后，才能设置当前账号刷新。',
-                    )}
+                  {t(resolveCurrentAccountRefreshDescription({
+                    platform: currentAccountRefreshPlatform,
+                    autoRefreshAvailable: isCurrentAccountRefreshAllowed,
+                    quotaCapsuleSyncActive: antigravityQuotaCapsuleSyncActive,
+                  }))}
                 </div>
               </div>
             </div>
@@ -1938,51 +2535,190 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
               </div>
             </div>
 
-            {/* ─── App Path ─── */}
-            {showAppPathSection && (
+            </>}
+
+            {type === 'antigravity' && config && (
               <div className="qs-section">
-                <div className="qs-section-header">
-                  <FolderOpen size={15} />
-                  <span>{getAppPathLabel()}</span>
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <span>
+                      {t(
+                        'settings.general.antigravityLaunchOnSwitch',
+                        '切换时启动 Antigravity',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={antigravityLaunchOnSwitch}
+                        onChange={(event) =>
+                          saveConfig({
+                            antigravity_launch_on_switch: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
                 </div>
-                <div className="qs-path-control">
+                <div className="qs-hint">
+                  {t(
+                    'antigravityLaunch.quickSwitchSetting',
+                  )}
+                </div>
+                <AntigravitySshSyncSettingsControl variant="quick" />
+                <AntigravityCommonSettingsVisibility variant="quick" />
+                <AntigravityDesktopSettingsFields
+                  settings={readAntigravityDesktopSettings(config)}
+                  variant="quick"
+                  onChange={updates => void saveConfig(updates)}
+                />
+                <div className="qs-hint">{t('antigravityLaunch.desktopSettingsHint')}</div>
+              </div>
+            )}
+
+            {/* ─── App Path ─── */}
+            {appTarget && (
+              <div className="qs-section">
+                {type !== 'codebuddy' && type !== 'codebuddy_cn' && type !== 'qoder' && type !== 'qoder_cn' && (
+                  <div className="qs-section-header">
+                    <FolderOpen size={15} />
+                    <span>{getAppPathLabel()}</span>
+                  </div>
+                )}
+                {type === 'codex' && config && (
+                  <>
+                    <div className="qs-row">
+                      <div className="qs-row-label">
+                        <span>
+                          {t(
+                            'settings.general.codexLaunchOnSwitch',
+                            '切换 Codex 时自动启动 Codex App',
+                          )}
+                        </span>
+                      </div>
+                      <div className="qs-row-control">
+                        <label className="qs-switch">
+                          <input
+                            type="checkbox"
+                            checked={config.codex_launch_on_switch}
+                            onChange={(event) =>
+                              saveConfig({
+                                codex_launch_on_switch: event.target.checked,
+                              })
+                            }
+                          />
+                          <span className="qs-switch-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+                    <div className="qs-hint">
+                      {t(
+                        'settings.general.codexLaunchOnSwitchDesc',
+                        '切换账号后自动启动或重启 Codex App',
+                      )}
+                    </div>
+                    <div className="qs-row">
+                      <div className="qs-row-label"><span>{t('settings.general.codexAutoRestoreTakeoverOnLaunch')}</span></div>
+                      <div className="qs-row-control">
+                        <label className="qs-switch">
+                          <input type="checkbox" checked={config.codex_auto_restore_takeover_on_launch}
+                            onChange={(event) => saveConfig({ codex_auto_restore_takeover_on_launch: event.target.checked })} />
+                          <span className="qs-switch-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+                    <div className="qs-hint">{t('settings.general.codexAutoRestoreTakeoverOnLaunchDesc')}</div>
+                  </>
+                )}
+                {type === 'antigravity' && (
+                  <AntigravityClientTabs
+                    selected={antigravityPathTarget}
+                    label={getAppPathLabel()}
+                    disabled={pathDetecting}
+                    onSelect={(target) => {
+                      setPathClient(target);
+                      setAppLaunchCandidates([]);
+                      setError(null);
+                    }}
+                  />
+                )}
+                {type === 'antigravity' ? (
+                  <>
+                    <PlatformLaunchPathField key={antigravityPathTarget} target={antigravityAppPathTarget(antigravityPathTarget)} />
+                    <PlatformLaunchPathField target="antigravity_cli" />
+                  </>
+                ) : type === 'codebuddy' || type === 'codebuddy_cn' ? (
+                  <>
+                    <PlatformLaunchPathField key={type} target={type} />
+                    <PlatformLaunchPathField target="codebuddy_cli" />
+                  </>
+                ) : type === 'qoder' || type === 'qoder_cn' ? (
+                  <QoderLaunchPathFields region={type === 'qoder_cn' ? 'cn' : 'global'} />
+                ) : config && (
+	                <div className="qs-path-control">
                   <input
                     type="text"
                     className="qs-path-input"
                     value={getAppPath()}
-                    placeholder={t('settings.general.codexAppPathPlaceholder', '默认路径')}
+                    placeholder={
+                      type === 'claude'
+                        ? t(
+                            'quickSettings.claude.appTargetPlaceholder',
+                            'Claude.exe 路径或 shell:AppsFolder\\...',
+                          )
+                        : t('settings.general.codexAppPathPlaceholder', '默认路径')
+                    }
                     onChange={(e) => {
-                      const key =
-                        type === 'antigravity'
-                          ? 'antigravity_app_path'
-                          : type === 'codex'
-                            ? 'codex_app_path'
-                            : type === 'github_copilot'
-                              ? 'vscode_app_path'
-                              : type === 'windsurf'
-                              ? 'windsurf_app_path'
-                                : type === 'cursor'
-                                  ? 'cursor_app_path'
-                                  : type === 'codebuddy'
-                                    ? 'codebuddy_app_path'
-                                    : type === 'codebuddy_cn'
-                                      ? 'codebuddy_cn_app_path'
-                                    : type === 'qoder'
-                                      ? 'qoder_app_path'
-                                    : type === 'trae'
-                                      ? 'trae_app_path'
-                                    : type === 'workbuddy'
-                                      ? 'workbuddy_app_path'
-                                    : type === 'zed'
-                                      ? 'zed_app_path'
-                                  : 'kiro_app_path';
-                      saveConfig({ [key]: e.target.value });
+                      setAppLaunchCandidates([]);
+                      saveConfig({ [getAppPathKeyForTarget(appTarget)]: e.target.value });
                     }}
                   />
                   <div className="qs-path-actions">
+                    {type === 'zcode' && (
+                      <button
+                        className="qs-btn"
+                        onClick={() => {
+                          setAppLaunchCandidates([]);
+                          saveConfig({ zcode_app_path: '' });
+                        }}
+                        disabled={pathDetecting || !getAppPath().trim()}
+                        title={t('common.clear', '清除')}
+                      >
+                        {t('common.clear', '清除')}
+                      </button>
+                    )}
+                    {type === 't3code' && (
+                      <button
+                        className="qs-btn"
+                        onClick={() => {
+                          setAppLaunchCandidates([]);
+                          saveConfig({ t3code_app_path: '' });
+                        }}
+                        disabled={pathDetecting || !getAppPath().trim()}
+                        title={t('common.clear', '清除')}
+                      >
+                        {t('common.clear', '清除')}
+                      </button>
+                    )}
+                    {type === 'orca' && (
+                      <button
+                        className="qs-btn"
+                        onClick={() => {
+                          setAppLaunchCandidates([]);
+                          saveConfig({ orca_app_path: '' });
+                        }}
+                        disabled={pathDetecting || !getAppPath().trim()}
+                        title={t('common.clear', '清除')}
+                      >
+                        {t('common.clear', '清除')}
+                      </button>
+                    )}
                     <button
                       className="qs-btn"
-                      onClick={() => handlePickAppPath(getAppTarget())}
+                      onClick={() => handlePickAppPath(appTarget)}
                       disabled={pathDetecting}
                       title={t('settings.general.codexPathSelect', '选择')}
                     >
@@ -1990,21 +2726,69 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     </button>
                     <button
                       className="qs-btn"
-                      onClick={() => handleResetAppPath(getAppTarget())}
+                      onClick={() => handleResetAppPath(appTarget)}
                       disabled={pathDetecting}
                       title={
                         pathDetecting
                           ? t('common.loading', '加载中...')
-                          : t('settings.general.codexPathReset', '恢复默认')
+                          : isWindows
+                            ? t('appPath.missing.scanApps', '检测运行中应用')
+                            : t('settings.general.codexPathReset', '恢复默认')
                       }
                     >
-                      <RefreshCw size={12} className={pathDetecting ? 'spin' : undefined} />
+                      {isWindows ? (
+                        pathDetecting
+                          ? t('common.loading', '加载中...')
+                          : t('appPath.missing.scanApps', '检测运行中应用')
+                      ) : (
+                        <RefreshCw size={12} className={pathDetecting ? 'spin' : undefined} />
+                      )}
                     </button>
-                  </div>
-                </div>
+	                  </div>
+	                </div>
+                )}
+
+                {type === 'claude' && <PlatformLaunchPathField target="claude_cli" />}
+
+	                {isWindows && config && (
+                  <>
+                    {appLaunchCandidates.length > 0 && (
+                      <div className="qs-claude-candidate-list">
+                        {appLaunchCandidates.map((candidate) => (
+                          <button
+                            key={`${candidate.target_type}:${candidate.target}`}
+                            type="button"
+                            className={`qs-claude-candidate-item${
+                              getAppPath().trim() === candidate.target ? ' selected' : ''
+                            }`}
+                            onClick={() => handleSelectAppLaunchCandidate(appTarget, candidate)}
+                          >
+                            <div className="qs-claude-candidate-main">
+                              <span>{candidate.label || getTitle()}</span>
+                              <span className="qs-claude-candidate-badge">
+                                {candidate.target_type === 'windows_app'
+                                  ? t('appPath.missing.windowsApp', 'Microsoft Store')
+                                  : 'EXE'}
+                              </span>
+                            </div>
+                            <div className="qs-claude-candidate-target">{candidate.target}</div>
+                            {!candidate.supports_multi_instance ? (
+                              <div className="qs-claude-candidate-note">
+                                {t(
+                                  'appPath.missing.defaultOnly',
+                                  '仅适用于默认桌面端；应用多开请选择真实 Claude.exe',
+                                )}
+                              </div>
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
 
                 {type === 'codex' && (
-                  <>
+                  <div className="qs-codex-quick-settings">
                     <div className="qs-row" style={{ marginTop: 8 }}>
                       <div className="qs-row-label">
                         <Zap size={15} />
@@ -2029,38 +2813,161 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       </div>
                     </div>
 
-                    <div className="qs-path-control">
+                    {config.codex_restart_specified_app_on_switch && (
+                      <div className="qs-path-control">
+                        <input
+                          type="text"
+                          className="qs-path-input"
+                          value={config.codex_specified_app_path}
+                          placeholder={t(
+                            'settings.general.codexSpecifiedAppPathPlaceholder',
+                            '例如 /Applications/Host.app',
+                          )}
+                          onChange={(e) =>
+                            saveConfig({ codex_specified_app_path: e.target.value })
+                          }
+                        />
+                        <div className="qs-path-actions">
+                          <button
+                            className="qs-btn"
+                            onClick={() => void handlePickCodexSpecifiedAppPath()}
+                            title={t('settings.general.codexPathSelect', '选择')}
+                          >
+                            {t('settings.general.codexPathSelect', '选择')}
+                          </button>
+                          <button
+                            className="qs-btn"
+                            onClick={() => saveConfig({ codex_specified_app_path: '' })}
+                            title={t('settings.general.codexPathReset', '恢复默认')}
+                          >
+                            <RefreshCw size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {type === 'claude' && (isMacOS || isWindows) && (
+              <div className="qs-section">
+                <div className="qs-row qs-row--top">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>{t('settings.general.claudeShareCodeSessionsOnSwitch')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
                       <input
-                        type="text"
-                        className="qs-path-input"
-                        value={config.codex_specified_app_path}
-                        placeholder={t(
-                          'settings.general.codexSpecifiedAppPathPlaceholder',
-                          '例如 /Applications/Host.app',
-                        )}
-                        onChange={(e) =>
-                          saveConfig({ codex_specified_app_path: e.target.value })
+                        type="checkbox"
+                        aria-label={t('settings.general.claudeShareCodeSessionsOnSwitch')}
+                        checked={config.claude_share_code_sessions_on_switch ?? false}
+                        onChange={(event) =>
+                          saveConfig({
+                            claude_share_code_sessions_on_switch: event.target.checked,
+                          })
                         }
                       />
-                      <div className="qs-path-actions">
-                        <button
-                          className="qs-btn"
-                          onClick={() => void handlePickCodexSpecifiedAppPath()}
-                          title={t('settings.general.codexPathSelect', '选择')}
-                        >
-                          {t('settings.general.codexPathSelect', '选择')}
-                        </button>
-                        <button
-                          className="qs-btn"
-                          onClick={() => saveConfig({ codex_specified_app_path: '' })}
-                          title={t('settings.general.codexPathReset', '恢复默认')}
-                        >
-                          <RefreshCw size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                )}
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('settings.general.claudeShareCodeSessionsOnSwitchDesc')}
+                </div>
+              </div>
+            )}
+
+            {type === 'codebuddy' && (
+              <div className="qs-section">
+                <div className="qs-row qs-row--top">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>{t('settings.general.codebuddyShareSessionsOnSwitch')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={config.codebuddy_share_sessions_on_switch ?? false}
+                        onChange={(event) =>
+                          saveConfig({
+                            codebuddy_share_sessions_on_switch: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('settings.general.codebuddyShareSessionsOnSwitchDesc')}
+                </div>
+              </div>
+            )}
+
+            {type === 'codebuddy_cn' && (
+              <div className="qs-section">
+                <div className="qs-row qs-row--top">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>
+                      {t('common.sessionSharing.title', {
+                        platform: getSessionSharingPlatformLabel(),
+                      })}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={getSessionSharingEnabled()}
+                        onChange={(event) => saveSessionSharingEnabled(event.target.checked)}
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('common.sessionSharing.fullDesc', {
+                    platform: getSessionSharingPlatformLabel(),
+                  })}
+                </div>
+              </div>
+            )}
+
+            {(type === 'workbuddy' || type === 'workbuddy_ai') && (
+              <div className="qs-section">
+                <div className="qs-row qs-row--top">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span
+                      title={t(workbuddySessionSharing.label)}
+                      style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    >
+                      {t(workbuddySessionSharing.label)}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        aria-label={t(workbuddySessionSharing.label)}
+                        checked={config[workbuddySessionSharing.key] ?? workbuddySessionSharing.defaultEnabled}
+                        onChange={(event) =>
+                          saveConfig({
+                            [workbuddySessionSharing.key]: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t(workbuddySessionSharing.description)}
+                </div>
               </div>
             )}
 
@@ -2088,193 +2995,6 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                   {t('quickSettings.codex.openConfigHint', '快速打开当前使用的 Codex config.toml 文件。')}
                 </div>
 
-                <div className="qs-codex-quick-config">
-                  <div className="qs-row qs-row--top">
-                    <div className="qs-row-label">
-                      <Zap size={15} />
-                      <span>
-                        {t(
-                          'quickSettings.codex.quickConfig.title',
-                          '上下文与压缩阈值',
-                        )}
-                      </span>
-                    </div>
-                    <div className="qs-row-control">
-                      <button
-                        className="qs-btn"
-                        onClick={() => void loadCodexQuickConfig()}
-                        disabled={codexQuickConfigLoading || codexQuickConfigSaving}
-                      >
-                        {codexQuickConfigLoading
-                          ? t('common.loading', '加载中...')
-                          : t('common.refresh', '刷新')}
-                      </button>
-                      <button
-                        className="qs-btn qs-btn--primary"
-                        onClick={() => void handleSaveCodexQuickConfig()}
-                        disabled={
-                          codexQuickConfigLoading ||
-                          codexQuickConfigSaving ||
-                          !codexQuickConfigDirty ||
-                          Boolean(codexQuickValidationError)
-                        }
-                      >
-                        {codexQuickConfigSaving
-                          ? t('common.saving', '保存中...')
-                          : t('common.save', '保存')}
-                      </button>
-                    </div>
-                  </div>
-
-                  {codexQuickConfigLoading ? (
-                    <div className="qs-hint">{t('common.loading', '加载中...')}</div>
-                  ) : (
-                    <>
-                      <div
-                        className="qs-codex-quick-preset-group"
-                        role="radiogroup"
-                        aria-label={t(
-                          'quickSettings.codex.quickConfig.presetLabel',
-                          '配置预设',
-                        )}
-                      >
-                        {codexQuickPresetOptions.map((option) => (
-                          <button
-                            key={option.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={codexQuickConfigPresetId === option.id}
-                            className={`qs-codex-quick-preset-btn ${
-                              codexQuickConfigPresetId === option.id ? 'active' : ''
-                            }`}
-                            onClick={() => handleCodexQuickPresetChange(option.id)}
-                            disabled={codexQuickConfigSaving}
-                          >
-                            <span className="qs-codex-quick-preset-btn__label">
-                              {option.label}
-                            </span>
-                            <span className="qs-codex-quick-preset-btn__desc">
-                              {option.desc}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                      <div className="qs-hint">
-                        {t(
-                          'quickSettings.codex.quickConfig.presetHint',
-                          '可直接选择预设（默认 / 516K / 1M），或切到自定义手动填写两个字段。',
-                        )}
-                      </div>
-
-                      <div className="qs-codex-quick-fields">
-                        <div className="qs-codex-quick-field">
-                          <label>
-                            {t(
-                              'quickSettings.codex.quickConfig.contextWindow',
-                              '上下文窗口',
-                            )}
-                          </label>
-                          <input
-                            className="qs-select qs-select--input-mode"
-                            type="text"
-                            inputMode="numeric"
-                            value={codexQuickContextWindowInput}
-                            onChange={(event) => {
-                              setCodexQuickConfigError(null);
-                              setCodexQuickConfigNotice(null);
-                              setCodexQuickContextWindowInput(event.target.value);
-                            }}
-                            disabled={!codexQuickIsCustomPreset || codexQuickConfigSaving}
-                            placeholder={String(CONTEXT_WINDOW_1M)}
-                          />
-                          <div className="qs-hint">
-                            {t(
-                              'quickSettings.codex.quickConfig.contextWindowHint',
-                              '写入 model_context_window。仅在“自定义”模式可编辑。',
-                            )}
-                          </div>
-                          {codexQuickContextWindowError && (
-                            <div className="qs-codex-quick-field-error">
-                              {codexQuickContextWindowError}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="qs-codex-quick-field">
-                          <label>
-                            {t(
-                              'quickSettings.codex.quickConfig.autoCompactLimit',
-                              '自动压缩阈值',
-                            )}
-                          </label>
-                          <input
-                            className="qs-select qs-select--input-mode"
-                            type="text"
-                            inputMode="numeric"
-                            value={codexQuickCompactLimitInput}
-                            onChange={(event) => {
-                              setCodexQuickConfigError(null);
-                              setCodexQuickConfigNotice(null);
-                              setCodexQuickCompactLimitInput(event.target.value);
-                            }}
-                            disabled={!codexQuickIsCustomPreset || codexQuickConfigSaving}
-                            placeholder={String(DEFAULT_AUTO_COMPACT_TOKEN_LIMIT)}
-                          />
-                          <div className="qs-hint">
-                            {t(
-                              'quickSettings.codex.quickConfig.autoCompactLimitHint',
-                              '写入 model_auto_compact_token_limit。仅在“自定义”模式可编辑。',
-                            )}
-                          </div>
-                          {codexQuickCompactLimitError && (
-                            <div className="qs-codex-quick-field-error">
-                              {codexQuickCompactLimitError}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {codexQuickConfigWarning && (
-                        <div className="qs-codex-quick-warning">
-                          {codexQuickConfigWarning}
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  {(codexQuickConfigError || codexQuickConfigNotice) && (
-                    <div
-                      className={`qs-codex-quick-status ${
-                        codexQuickConfigError ? 'error' : 'success'
-                      }`}
-                    >
-                      {codexQuickConfigError || codexQuickConfigNotice}
-                    </div>
-                  )}
-                </div>
-
-                <div className="qs-row">
-                  <div className="qs-row-label">
-                    <Zap size={15} />
-                    <span>
-                      {t(
-                        'settings.general.codexLaunchOnSwitch',
-                        '切换 Codex 时自动启动 Codex App'
-                      )}
-                    </span>
-                  </div>
-                  <div className="qs-row-control">
-                    <label className="qs-switch">
-                      <input
-                        type="checkbox"
-                        checked={config.codex_launch_on_switch}
-                        onChange={(e) => saveConfig({ codex_launch_on_switch: e.target.checked })}
-                      />
-                      <span className="qs-switch-slider"></span>
-                    </label>
-                  </div>
-                </div>
-
                 <div className="qs-row">
                   <div className="qs-row-label">
                     <Zap size={15} />
@@ -2292,6 +3012,30 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                         checked={config.openclaw_auth_overwrite_on_switch}
                         onChange={(e) =>
                           saveConfig({ openclaw_auth_overwrite_on_switch: e.target.checked })
+                        }
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>
+                      {t(
+                        'settings.general.hermesAuthOverwrite',
+                        '切换 Codex 时同步 Hermes'
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.hermes_auth_overwrite_on_switch)}
+                        onChange={(e) =>
+                          saveConfig({ hermes_auth_overwrite_on_switch: e.target.checked })
                         }
                       />
                       <span className="qs-switch-slider"></span>
@@ -2365,6 +3109,44 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                   </div>
                 </div>
 
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>{t('codex.list.showAdditionalQuota', '显示模型专属配额')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={codexShowAdditionalQuota}
+                        onChange={(e) => handleCodexAdditionalQuotaToggle(e.target.checked)}
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <Zap size={15} />
+                    <span>{t('codex.list.planBadgeStyle', '套餐徽章样式')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <SingleSelectDropdown
+                      className="qs-dropdown"
+                      value={codexPlanBadgeStyle}
+                      ariaLabel={t('codex.list.planBadgeStyle', '套餐徽章样式')}
+                      options={[
+                        { value: 'default', label: t('codex.list.planBadgeStyleDefault', '默认') },
+                        { value: 'outline', label: t('codex.list.planBadgeStyleOutline', '描边') },
+                        { value: 'soft', label: t('codex.list.planBadgeStyleSoft', '柔和') },
+                        { value: 'mono', label: t('codex.list.planBadgeStyleMono', '单色') },
+                      ]}
+                      onChange={(value) => handleCodexPlanBadgeStyleChange(value as CodexPlanBadgeStyle)}
+                    />
+                  </div>
+                </div>
+
                 <div
                   className="qs-field-group"
                   style={{ marginTop: 6, paddingTop: 8, borderTop: '1px solid var(--border-light)' }}
@@ -2391,7 +3173,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       <div className="qs-row">
                         <div className="qs-row-label">
                           <span>
-                            primary_window ({t('codex.quota.hourly', '5小时配额')}) {t('quickSettings.autoSwitch.threshold', '切号阈值')}
+                            {t('codex.thresholds.shortCycle')} {t('quickSettings.autoSwitch.threshold', '切号阈值')}
                           </span>
                         </div>
                         <div className="qs-row-control">
@@ -2435,13 +3217,13 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       </div>
 
                       <div className="qs-hint" style={{ marginTop: 0, marginBottom: 4 }}>
-                        {t('quickSettings.codexWindow.orDivider', 'OR（命中任一即触发）')}
+                        {t('quickSettings.codexWindow.orDivider')}
                       </div>
 
                       <div className="qs-row">
                         <div className="qs-row-label">
                           <span>
-                            secondary_window ({t('codex.quota.weekly', '周配额')}) {t('quickSettings.autoSwitch.threshold', '切号阈值')}
+                            {t('codex.thresholds.weekly')} {t('quickSettings.autoSwitch.threshold', '切号阈值')}
                           </span>
                         </div>
                         <div className="qs-row-control">
@@ -2491,9 +3273,18 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                         <div className="qs-row-control qs-row-control--fill">
                           <AutoSwitchAccountScopeSelector
                             mode={codexAutoSwitchAccountScopeMode}
-                            onModeChange={(mode) =>
-                              saveConfig({ codex_auto_switch_account_scope_mode: mode })
-                            }
+                            onModeChange={(mode) => {
+                              // all_accounts ignores selected IDs at runtime; clear
+                              // the list so config does not keep a stale subset.
+                              if (mode === AUTO_SWITCH_SCOPE_ALL_ACCOUNTS) {
+                                saveConfig({
+                                  codex_auto_switch_account_scope_mode: mode,
+                                  codex_auto_switch_selected_account_ids: [],
+                                });
+                                return;
+                              }
+                              saveConfig({ codex_auto_switch_account_scope_mode: mode });
+                            }}
                             selectedAccountIds={codexAutoSwitchSelectedAccountIds}
                             onSelectedAccountIdsChange={(ids) =>
                               saveConfig({ codex_auto_switch_selected_account_ids: ids })
@@ -2506,25 +3297,21 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       </div>
 
                       <div className="qs-hint">
-                        {t(
-                          'quickSettings.autoSwitch.hint',
-                          '当任意模型配额低于阈值时，自动切换到配额最高的账号。'
-                        )}
                         <div>
-                          {t(
-                            'quickSettings.codexWindow.primaryWindowMeaning',
-                            'primary_window 一般指 5 小时配额；免费用户下 primary_window 可能对应周配额，不同订阅可能不同。'
-                          )}
+                          {t('codex.thresholds.windowHint')}
                         </div>
-                        <div>
-                          {`primary_window <= ${codexAutoSwitchPrimaryThresholdValue}% OR secondary_window <= ${codexAutoSwitchSecondaryThresholdValue}%`}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
+	                        <div>
+                          {t('codex.thresholds.rule', {
+                            shortCycle: codexAutoSwitchPrimaryThresholdValue,
+                            weekly: codexAutoSwitchSecondaryThresholdValue,
+                          })}
+	                        </div>
+		                </div>
+	                    </div>
+		                )}
+	              </div>
+	            </div>
+	          )}
 
             {/* ─── GitHub Copilot: opencode sync ─── */}
             {type === 'github_copilot' && (
@@ -2647,7 +3434,7 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                     <div className="qs-hint">
                       {t(
                         'settings.general.antigravityDualSwitchNoRestartDesc',
-                        '切号时同时执行本地落盘与扩展无感切号，不再自动重启 Antigravity。'
+                        '切号时同时执行本地落盘与扩展无感切号，不再自动重启 Antigravity IDE。'
                       )}
                     </div>
                   </>
@@ -2697,25 +3484,108 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                             <span className="qs-input-unit">%</span>
                           </div>
                         ) : (
-                          <select
-                            className="qs-select"
+                          <SingleSelectDropdown
+                            className="qs-dropdown"
                             value={String(config.auto_switch_threshold)}
-                            onChange={(e) => handleThresholdSelectChange(e.target.value)}
-                          >
-                            {!isThresholdPreset && (
-                              <option value={String(config.auto_switch_threshold)}>
-                                {config.auto_switch_threshold}%
-                              </option>
-                            )}
-                            <option value="0">0%</option>
-                            <option value="20">20%</option>
-                            <option value="40">40%</option>
-                            <option value="60">60%</option>
-                            <option value="custom">{t('quickSettings.customInput', '自定义')}</option>
-                          </select>
+                            ariaLabel={t('quickSettings.autoSwitch.threshold', '切号阈值')}
+                            options={[
+                              ...(!isThresholdPreset
+                                ? [{ value: String(config.auto_switch_threshold), label: `${config.auto_switch_threshold}%` }]
+                                : []),
+                              { value: '0', label: '0%' },
+                              { value: '20', label: '20%' },
+                              { value: '40', label: '40%' },
+                              { value: '60', label: '60%' },
+                              { value: 'custom', label: t('quickSettings.customInput', '自定义') },
+                            ]}
+                            onChange={handleThresholdSelectChange}
+                          />
                         )}
                       </div>
                     </div>
+
+                    <div className="qs-row">
+                      <div className="qs-row-label">
+                        <span>
+                          {t('quickSettings.autoSwitch.windowThresholdsEnable', '按 5h / 周额度分别设阈值')}
+                        </span>
+                      </div>
+                      <div className="qs-row-control">
+                        <label className="qs-switch">
+                          <input
+                            type="checkbox"
+                            checked={agWindowThresholdsEnabled}
+                            onChange={(e) =>
+                              saveConfig({ auto_switch_window_thresholds_enabled: e.target.checked })
+                            }
+                          />
+                          <span className="qs-switch-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+
+                    {agWindowThresholdsEnabled && (
+                      <>
+                        {(
+                          [
+                            [
+                              'auto_switch_five_hour_threshold',
+                              t('quickSettings.autoSwitch.fiveHourThreshold', '5h 额度切号阈值'),
+                              agFiveHourCustomThreshold,
+                              setAgFiveHourCustomThreshold,
+                              agFiveHourThresholdValue,
+                            ],
+                            [
+                              'auto_switch_weekly_threshold',
+                              t('quickSettings.autoSwitch.weeklyThreshold', '周额度切号阈值'),
+                              agWeeklyCustomThreshold,
+                              setAgWeeklyCustomThreshold,
+                              agWeeklyThresholdValue,
+                            ],
+                          ] as const
+                        ).map(([key, label, value, setValue, fallback]) => (
+                          <div className="qs-row" key={key}>
+                            <div className="qs-row-label">
+                              <span>{label}</span>
+                            </div>
+                            <div className="qs-row-control">
+                              <div className="qs-inline-input">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  className="qs-select qs-select--input-mode qs-select--with-unit"
+                                  value={value}
+                                  placeholder={t('quickSettings.inputPercent', '输入百分比')}
+                                  onChange={(e) =>
+                                    handleCodexWindowThresholdInputChange(e.target.value, setValue)
+                                  }
+                                  onBlur={() =>
+                                    handleCodexWindowCustomThresholdApply(value, setValue, key, fallback)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleCodexWindowCustomThresholdApply(value, setValue, key, fallback);
+                                    }
+                                  }}
+                                />
+                                <span className="qs-input-unit">%</span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        <div className="qs-hint" style={{ marginTop: 0 }}>
+                          {t(
+                            'quickSettings.autoSwitch.windowThresholdsHint',
+                            '5h 或周额度任一低于各自阈值即切号（满足任一条件即触发）；上方「切号阈值」仅用于模型级额度。'
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    <AntigravityAutoSwitchFamilySettings
+                      variant="quick-settings" config={config} onChange={saveConfig} />
 
                     <div className="qs-row">
                       <div className="qs-row-label">
@@ -2762,22 +3632,22 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                               />
                             </div>
                           ) : (
-                            <select
-                              className="qs-select"
+                            <SingleSelectDropdown
+                              className="qs-dropdown"
                               value={String(creditsAutoSwitchThresholdValue)}
-                              onChange={(e) => handleCreditsThresholdSelectChange(e.target.value)}
-                            >
-                              {!isCreditsThresholdPreset && (
-                                <option value={String(creditsAutoSwitchThresholdValue)}>
-                                  {creditsAutoSwitchThresholdValue}
-                                </option>
-                              )}
-                              <option value="0">0</option>
-                              <option value="5">5</option>
-                              <option value="10">10</option>
-                              <option value="20">20</option>
-                              <option value="custom">{t('quickSettings.customInput', '自定义')}</option>
-                            </select>
+                              ariaLabel={t('quickSettings.autoSwitch.creditsThreshold', 'Credits 阈值')}
+                              options={[
+                                ...(!isCreditsThresholdPreset
+                                  ? [{ value: String(creditsAutoSwitchThresholdValue), label: String(creditsAutoSwitchThresholdValue) }]
+                                  : []),
+                                { value: '0', label: '0' },
+                                { value: '5', label: '5' },
+                                { value: '10', label: '10' },
+                                { value: '20', label: '20' },
+                                { value: 'custom', label: t('quickSettings.customInput', '自定义') },
+                              ]}
+                              onChange={handleCreditsThresholdSelectChange}
+                            />
                           )}
                         </div>
                       </div>
@@ -2788,18 +3658,16 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                         <span>{t('quickSettings.autoSwitch.triggerModel', '触发模型')}</span>
                       </div>
                       <div className="qs-row-control">
-                        <select
-                          className="qs-select"
+                        <SingleSelectDropdown
+                          className="qs-dropdown"
                           value={autoSwitchScopeMode}
-                          onChange={(e) => handleAutoSwitchScopeModeChange(e.target.value)}
-                        >
-                          <option value="any_group">
-                            {t('quickSettings.autoSwitch.scopeAnyGroup', '任一模型分组')}
-                          </option>
-                          <option value="selected_groups">
-                            {t('quickSettings.autoSwitch.scopeSelectedGroups', '指定模型分组')}
-                          </option>
-                        </select>
+                          ariaLabel={t('quickSettings.autoSwitch.triggerModel', '触发模型')}
+                          options={[
+                            { value: 'any_group', label: t('quickSettings.autoSwitch.scopeAnyGroup', '任一模型分组') },
+                            { value: 'selected_groups', label: t('quickSettings.autoSwitch.scopeSelectedGroups', '指定模型分组') },
+                          ]}
+                          onChange={handleAutoSwitchScopeModeChange}
+                        />
                       </div>
                     </div>
 
@@ -2844,9 +3712,16 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                       <div className="qs-row-control qs-row-control--fill">
                         <AutoSwitchAccountScopeSelector
                           mode={autoSwitchAccountScopeMode}
-                          onModeChange={(mode) =>
-                            saveConfig({ auto_switch_account_scope_mode: mode })
-                          }
+                          onModeChange={(mode) => {
+                            if (mode === AUTO_SWITCH_SCOPE_ALL_ACCOUNTS) {
+                              saveConfig({
+                                auto_switch_account_scope_mode: mode,
+                                auto_switch_selected_account_ids: [],
+                              });
+                              return;
+                            }
+                            saveConfig({ auto_switch_account_scope_mode: mode });
+                          }}
                           selectedAccountIds={autoSwitchSelectedAccountIds}
                           onSelectedAccountIdsChange={(ids) =>
                             saveConfig({ auto_switch_selected_account_ids: ids })
@@ -2868,11 +3743,53 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                   )}
                 </div>
 
+                {isMacOS && config && (
+                  <div className="qs-row">
+                    <div className="qs-row-label">
+                      <span>{t('settings.general.menuBarAntigravityMetric')}</span>
+                    </div>
+                    <div className="qs-row-control qs-row-control--fill">
+                      <AntigravityMenuBarQuotaSelect
+                        accounts={antigravityAccounts}
+                        value={config.menu_bar_antigravity_metric ?? ''}
+                        onChange={(value) => void saveConfig({ menu_bar_antigravity_metric: value })}
+                      />
+                    </div>
+                  </div>
+                )}
                 {renderQuotaAlertControls()}
               </div>
             )}
 
-            {type !== 'antigravity' && (
+            {type === 't3code' && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <Zap size={15} />
+                  <span>{t('settings.general.t3codeAppUiInjection')}</span>
+                </div>
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <span>{t('common.enabled')}</span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.t3code_app_ui_injection_enabled ?? true)}
+                        onChange={(e) =>
+                          saveConfig({ t3code_app_ui_injection_enabled: e.target.checked })
+                        }
+                      />
+                      <span className="qs-switch-slider" />
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t('settings.general.t3codeAppUiInjectionDesc')}
+                </div>
+              </div>
+            )}
+            {type !== 'antigravity' && type !== 'zcode' && type !== 't3code' && type !== 'orca' && type !== 'workbuddy_ai' && (
               <div className="qs-section qs-section--highlight">
                 <div className="qs-section-header">
                   <Zap size={15} />
@@ -2880,6 +3797,71 @@ export function QuickSettingsPopover({ type }: QuickSettingsPopoverProps) {
                 </div>
                 {renderQuotaAlertControls()}
               </div>
+            )}
+
+            {type === 'codex' && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <Settings size={15} />
+                  <span>{t('codex.quotaHistory.title')}</span>
+                </div>
+                <CodexQuotaRecoverySettings variant="quick-settings" />
+                <CodexQuotaHistorySettings variant="quick-settings" />
+              </div>
+            )}
+
+            {type === 'claude' && config && (
+              <div className="qs-section">
+                <div className="qs-section-header">
+                  <Zap size={15} />
+                  <span>
+                    {t(
+                      'settings.general.claudeQuotaDisplayRemaining',
+                      'Claude 额度显示剩余%',
+                    )}
+                  </span>
+                </div>
+                <div className="qs-row">
+                  <div className="qs-row-label">
+                    <span>
+                      {t(
+                        'settings.general.claudeQuotaDisplayRemaining',
+                        'Claude 额度显示剩余%',
+                      )}
+                    </span>
+                  </div>
+                  <div className="qs-row-control">
+                    <label className="qs-switch">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.claude_quota_display_remaining)}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          setClaudeQuotaDisplayRemainingEnabled(enabled);
+                          void saveConfig({
+                            claude_quota_display_remaining: enabled,
+                          });
+                        }}
+                      />
+                      <span className="qs-switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div className="qs-hint">
+                  {t(
+                    'settings.general.claudeQuotaDisplayRemainingDesc',
+                    '默认显示已用百分比；开启后改为显示剩余百分比。自动切号与预警仍按已用比例计算。',
+                  )}
+                </div>
+              </div>
+            )}
+            {isMacOS && (
+              <MenuBarLeftClickSetting
+                variant="quick-settings"
+                opensMainWindow={config.menu_bar_left_click_opens_main_window ?? false}
+                disabled={config.show_tray_icon === false}
+                onChange={(value) => void saveConfig({ menu_bar_left_click_opens_main_window: value })}
+              />
             )}
           </div>
         )}

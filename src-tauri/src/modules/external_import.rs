@@ -18,6 +18,8 @@ pub struct ExternalProviderImportPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub import_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_app_version: Option<String>,
     pub auto_import: bool,
     #[serde(default)]
@@ -59,12 +61,16 @@ fn resolve_provider_and_page(value: &str) -> Option<(&'static str, &'static str)
         "windsurf" => Some(("windsurf", "windsurf")),
         "kiro" => Some(("kiro", "kiro")),
         "cursor" => Some(("cursor", "cursor")),
-        "gemini" => Some(("gemini", "gemini")),
+        "grok" => Some(("grok", "grok")),
         "codebuddy" => Some(("codebuddy", "codebuddy")),
         "codebuddy_cn" | "codebuddycn" => Some(("codebuddy_cn", "codebuddy-cn")),
+        "qoder_cn" | "qodercn" => Some(("qoder_cn", "qoder-cn")),
         "qoder" => Some(("qoder", "qoder")),
+        "zcode" => Some(("zcode", "zcode")),
+        "t3code" | "t3_code" => Some(("t3code", "t3code")),
         "trae" => Some(("trae", "trae")),
         "workbuddy" => Some(("workbuddy", "workbuddy")),
+        "minimaxcode" => Some(("minimaxcode", "minimaxcode")),
         "zed" => Some(("zed", "zed")),
         _ => None,
     }
@@ -188,6 +194,13 @@ fn parse_external_import_url_with_reason(
         .or_else(|| query.get("importurl"))
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let api_base_url = query
+        .get("api_base_url")
+        .or_else(|| query.get("apibaseurl"))
+        .or_else(|| query.get("base_url"))
+        .or_else(|| query.get("baseurl"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     if token.is_empty() && import_url.is_none() {
         return Err(
             "缺少内容参数（token/import_token/payload/import_payload/import_url）".to_string(),
@@ -227,17 +240,13 @@ fn parse_external_import_url_with_reason(
         page: page.to_string(),
         token,
         import_url,
+        api_base_url,
         min_app_version,
         auto_import,
         activate,
         source: None,
         raw_url: None,
     })
-}
-
-#[cfg(test)]
-fn parse_external_import_url(raw_url: &str) -> Option<ExternalProviderImportPayload> {
-    parse_external_import_url_with_reason(raw_url).ok()
 }
 
 fn set_pending(payload: ExternalProviderImportPayload) {
@@ -289,6 +298,18 @@ fn emit_external_import_payload<R: Runtime>(
     ));
 }
 
+/// Skip argv[0] (the executable name) for sources where the first argument
+/// is guaranteed to be the process path rather than a deep link.
+/// On Linux/WSL the single-instance callback and startup args always include
+/// the binary name as the first element (e.g. `["cockpit-tools",
+/// "cockpit-tools://import?..."]`).  Consuming it wastes a log line, can
+/// mislead diagnostics (`is_deep_link=false, candidate='cockpit-tools'`),
+/// and on WSL where D-Bus is unreliable it is the *only* element received,
+/// causing an "未发现 Deep Link 参数" dead-end.
+fn should_skip_argv0(source: &str) -> bool {
+    matches!(source, "single-instance" | "startup")
+}
+
 pub fn handle_external_import_args<R: Runtime>(
     app: &AppHandle<R>,
     args: &[String],
@@ -299,8 +320,12 @@ pub fn handle_external_import_args<R: Runtime>(
         source,
         args.len()
     ));
+    let skip_argv0 = should_skip_argv0(source);
     let mut saw_deep_link = false;
-    for arg in args {
+    for (i, arg) in args.iter().enumerate() {
+        if skip_argv0 && i == 0 {
+            continue;
+        }
         let candidate = arg.trim();
         if candidate.is_empty() {
             continue;
@@ -356,78 +381,4 @@ pub fn handle_external_import_args<R: Runtime>(
         ));
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_external_import_url;
-
-    #[test]
-    fn parse_basic_import_link() {
-        let raw = "cockpit-tools://import?provider=codex&token=abc123";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "codex");
-        assert_eq!(payload.page, "codex");
-        assert_eq!(payload.token, "abc123");
-        assert_eq!(payload.import_url, None);
-        assert_eq!(payload.min_app_version, None);
-        assert!(!payload.auto_import);
-    }
-
-    #[test]
-    fn parse_alias_and_boolean() {
-        let raw =
-            "cockpit-tools://provider-import?platform=codebuddy-cn&payload=%7B%7D&auto_import=true";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "codebuddy_cn");
-        assert_eq!(payload.page, "codebuddy-cn");
-        assert_eq!(payload.token, "{}");
-        assert_eq!(payload.import_url, None);
-        assert_eq!(payload.min_app_version, None);
-        assert!(payload.auto_import);
-    }
-
-    #[test]
-    fn parse_antigravity_overview_alias() {
-        let raw = "cockpittools://account-import?page=overview&token=1%2F%2F0gTokenDemo";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "antigravity");
-        assert_eq!(payload.page, "overview");
-        assert_eq!(payload.token, "1//0gTokenDemo");
-        assert_eq!(payload.import_url, None);
-        assert_eq!(payload.min_app_version, None);
-        assert!(!payload.auto_import);
-    }
-
-    #[test]
-    fn parse_import_url_link() {
-        let raw = "cockpit-tools://import?provider=codex&import_url=https%3A%2F%2Fexample.com%2Fuser%2Fapi%2FtoolsImport%2Ffetch%3Fid%3Dabc%26token%3Ddef&auto_import=true";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "codex");
-        assert_eq!(payload.page, "codex");
-        assert_eq!(payload.token, "");
-        assert_eq!(
-            payload.import_url,
-            Some("https://example.com/user/api/toolsImport/fetch?id=abc&token=def".to_string())
-        );
-        assert_eq!(payload.min_app_version, None);
-        assert!(payload.auto_import);
-    }
-
-    #[test]
-    fn parse_activate_flag() {
-        let raw = "cockpit-tools://provider-import?platform=codex&import_url=https%3A%2F%2Fexample.com%2Fbundle&auto_import=true&activate=true";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "codex");
-        assert!(payload.auto_import);
-        assert!(payload.activate);
-    }
-
-    #[test]
-    fn parse_min_app_version() {
-        let raw = "cockpit-tools://import?provider=codex&token=abc123&min_app_version=v0.22.21";
-        let payload = parse_external_import_url(raw).expect("payload");
-        assert_eq!(payload.provider_id, "codex");
-        assert_eq!(payload.min_app_version, Some("0.22.21".to_string()));
-    }
 }

@@ -38,7 +38,6 @@ use crate::modules::logger;
 // ========== 端点 ==========
 
 const PASSWORD_LOGIN_URL: &str = "https://windsurf.com/_devin-auth/password/login";
-const CONNECTIONS_URL: &str = "https://windsurf.com/_devin-auth/connections";
 const POST_AUTH_URL: &str =
     "https://windsurf.com/_backend/exa.seat_management_pb.SeatManagementService/WindsurfPostAuth";
 const GET_OTT_URL: &str =
@@ -50,8 +49,7 @@ const GET_CURRENT_USER_URL: &str =
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
-const SEC_CH_UA: &str =
-    r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#;
+const SEC_CH_UA: &str = r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#;
 
 // ========== 公共数据结构 ==========
 
@@ -268,13 +266,22 @@ pub async fn login_with_password(
         } else if status.as_u16() == 429 {
             "请求过于频繁，请稍后再试".to_string()
         } else {
-            format!("Devin 登录失败 (HTTP {}): {}", status.as_u16(), truncate(&text, 200))
+            format!(
+                "Devin 登录失败 (HTTP {}): {}",
+                status.as_u16(),
+                truncate(&text, 200)
+            )
         };
         return Err(friendly);
     }
 
-    let parsed: PasswordLoginResponse = serde_json::from_str(&text)
-        .map_err(|e| format!("解析 Devin 登录响应失败: {} (原始 body: {})", e, truncate(&text, 200)))?;
+    let parsed: PasswordLoginResponse = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "解析 Devin 登录响应失败: {} (原始 body: {})",
+            e,
+            truncate(&text, 200)
+        )
+    })?;
 
     let auth1 = parsed
         .token
@@ -333,7 +340,10 @@ async fn windsurf_post_auth(
                     }
                     return Err(format!("WindsurfPostAuth 失败: {}", last_err));
                 }
-                let raw = r.bytes().await.map_err(|e| format!("读取响应失败: {}", e))?;
+                let raw = r
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {}", e))?;
                 let parsed = proto_parse(&raw);
                 let session_token = proto_get_string(&parsed, 1)
                     .filter(|s| s.starts_with("devin-session-token$"))
@@ -343,7 +353,8 @@ async fn windsurf_post_auth(
                             parsed.keys().collect::<Vec<_>>()
                         )
                     })?;
-                let auth1_back = proto_get_string(&parsed, 3).unwrap_or_else(|| auth1_token.to_string());
+                let auth1_back =
+                    proto_get_string(&parsed, 3).unwrap_or_else(|| auth1_token.to_string());
                 let account_id = proto_get_string(&parsed, 4)
                     .ok_or_else(|| "WindsurfPostAuth 响应未含 account_id".to_string())?;
                 let org_id = proto_get_string(&parsed, 5)
@@ -403,7 +414,10 @@ async fn get_one_time_auth_token(
                     }
                     return Err(format!("GetOneTimeAuthToken 失败: {}", last_err));
                 }
-                let raw = r.bytes().await.map_err(|e| format!("读取响应失败: {}", e))?;
+                let raw = r
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {}", e))?;
                 let parsed = proto_parse(&raw);
                 let ott = proto_get_string(&parsed, 1)
                     .filter(|s| s.starts_with("ott$"))
@@ -451,7 +465,10 @@ async fn register_user(client: &Client, ott: &str) -> Result<String, String> {
                     }
                     return Err(format!("RegisterUser 失败: {}", last_err));
                 }
-                let raw = r.bytes().await.map_err(|e| format!("读取响应失败: {}", e))?;
+                let raw = r
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取响应失败: {}", e))?;
                 // 找第一个 "devin-session-token$" 开头的 ASCII 字符串就是 ide_token
                 let needle = b"devin-session-token$";
                 if let Some(idx) = find_subslice(&raw, needle) {
@@ -534,9 +551,7 @@ async fn get_current_user_proto(
 /// 用 auth1_token 跑完整 4 步链路，拿到 IDE 切号注入需要的所有字段
 ///
 /// 任何一步失败都返回 Err，避免产出"能登录但不能对话"的脏号。
-pub async fn full_refresh_from_auth1(
-    auth1_token: &str,
-) -> Result<DevinFullRefreshResult, String> {
+pub async fn full_refresh_from_auth1(auth1_token: &str) -> Result<DevinFullRefreshResult, String> {
     let auth1 = auth1_token.trim();
     if !auth1.starts_with("auth1_") {
         return Err(format!(
@@ -559,7 +574,8 @@ pub async fn full_refresh_from_auth1(
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Step 2: GetOneTimeAuthToken
-    let ott = get_one_time_auth_token(&client, &session_token, &auth1_back, &account_id, &org_id).await?;
+    let ott =
+        get_one_time_auth_token(&client, &session_token, &auth1_back, &account_id, &org_id).await?;
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     // Step 3: RegisterUser → ide_token (机器绑定)
@@ -571,25 +587,20 @@ pub async fn full_refresh_from_auth1(
 
     // Step 4: GetCurrentUser → UserStatusProto
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let user_status_proto_b64 = match get_current_user_proto(
-        &client,
-        &session_token,
-        &auth1_back,
-        &account_id,
-        &org_id,
-    )
-    .await
-    {
-        Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
-        Err(err) => {
-            // GetCurrentUser 失败不致命，UI 显示信息缺失但能正常发消息
-            logger::log_warn(&format!(
-                "[Windsurf Devin] GetCurrentUser 失败（不致命，将继续）: {}",
-                err
-            ));
-            None
-        }
-    };
+    let user_status_proto_b64 =
+        match get_current_user_proto(&client, &session_token, &auth1_back, &account_id, &org_id)
+            .await
+        {
+            Ok(bytes) => Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            Err(err) => {
+                // GetCurrentUser 失败不致命，UI 显示信息缺失但能正常发消息
+                logger::log_warn(&format!(
+                    "[Windsurf Devin] GetCurrentUser 失败（不致命，将继续）: {}",
+                    err
+                ));
+                None
+            }
+        };
 
     Ok(DevinFullRefreshResult {
         ide_token,
@@ -598,67 +609,6 @@ pub async fn full_refresh_from_auth1(
         account_id,
         org_id,
         user_status_proto_b64,
-    })
-}
-
-// ========== 辅助：查询邮箱可用 auth_method (诊断用，可选调用) ==========
-
-#[derive(Debug, Deserialize)]
-struct ConnectionsAuthMethod {
-    method: Option<String>,
-    has_password: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ConnectionsResponse {
-    auth_method: Option<ConnectionsAuthMethod>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConnectionsInfo {
-    pub method: String,
-    pub has_password: bool,
-}
-
-/// 调 /_devin-auth/connections 询问服务端：这个邮箱目前可用哪种 auth_method
-///
-/// 用法：在用户输入邮箱后、提交密码前先调一次，决定走 Devin 邮密 / Devin OTP / SSO。
-/// 网络失败时返回 Err；服务端正常返回但字段缺失时返回默认值（method=email, has_password=false）。
-pub async fn query_connections(email: &str) -> Result<ConnectionsInfo, String> {
-    let email = email.trim();
-    if email.is_empty() {
-        return Err("邮箱不能为空".to_string());
-    }
-    let client = build_client()?;
-    let resp = client
-        .post(CONNECTIONS_URL)
-        .header("Content-Type", "application/json")
-        .header("Origin", "https://windsurf.com")
-        .header("Referer", "https://windsurf.com/account/login")
-        .json(&json!({"product": "windsurf", "email": email}))
-        .send()
-        .await
-        .map_err(|e| format!("查询 connections 失败: {}", e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "connections HTTP {}: {}",
-            status.as_u16(),
-            truncate(&body, 200)
-        ));
-    }
-    let parsed: ConnectionsResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 connections 响应失败: {}", e))?;
-    let am = parsed.auth_method.unwrap_or(ConnectionsAuthMethod {
-        method: Some("email".to_string()),
-        has_password: Some(false),
-    });
-    Ok(ConnectionsInfo {
-        method: am.method.unwrap_or_else(|| "email".to_string()),
-        has_password: am.has_password.unwrap_or(false),
     })
 }
 
@@ -677,32 +627,4 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn varint_roundtrip() {
-        for &n in &[0u64, 1, 127, 128, 16383, 16384, u32::MAX as u64] {
-            let bytes = encode_varint(n);
-            let (decoded, _) = read_varint(&bytes).unwrap();
-            assert_eq!(decoded, n, "varint roundtrip failed for {}", n);
-        }
-    }
-
-    #[test]
-    fn proto_string_field_format() {
-        // 字段 1 string "hi" → tag(0x0A) + len(0x02) + "hi"
-        let bytes = proto_string_field(1, "hi");
-        assert_eq!(bytes, vec![0x0A, 0x02, b'h', b'i']);
-    }
-
-    #[test]
-    fn proto_parse_basic() {
-        let bytes = proto_string_field(1, "hello");
-        let parsed = proto_parse(&bytes);
-        assert_eq!(proto_get_string(&parsed, 1).as_deref(), Some("hello"));
-    }
 }

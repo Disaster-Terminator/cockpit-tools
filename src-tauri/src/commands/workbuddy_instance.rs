@@ -5,7 +5,7 @@ use crate::modules;
 
 const DEFAULT_INSTANCE_ID: &str = "__default__";
 
-fn inject_bound_account_for_instance_start(
+async fn inject_bound_account_for_instance_start(
     user_data_dir: &str,
     bind_account_id: Option<&str>,
 ) -> Result<(), String> {
@@ -16,6 +16,19 @@ fn inject_bound_account_for_instance_start(
         return Ok(());
     };
 
+    let user_data_dir = user_data_dir.to_string();
+    let bind_id = bind_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        inject_bound_account_for_instance_start_blocking(&user_data_dir, &bind_id)
+    })
+    .await
+    .map_err(|error| format!("WorkBuddy 账号切换后台任务失败: {}", error))?
+}
+
+fn inject_bound_account_for_instance_start_blocking(
+    user_data_dir: &str,
+    bind_id: &str,
+) -> Result<(), String> {
     let account = modules::workbuddy_account::load_account(bind_id)
         .ok_or_else(|| format!("绑定账号不存在: {}", bind_id))?;
     modules::logger::log_info(&format!(
@@ -23,13 +36,17 @@ fn inject_bound_account_for_instance_start(
         bind_id, account.email, user_data_dir
     ));
 
-    modules::workbuddy_account::write_account_to_default_client(&account)?;
+    modules::workbuddy_session_transfer::prepare_account_switch(
+        Path::new(user_data_dir),
+        &account,
+    )?;
 
     modules::logger::log_info(&format!(
         "[WorkBuddy Instance] 账号注入完成: email={}, user_data_dir={}",
         account.email, user_data_dir
     ));
 
+    modules::workbuddy_account::touch_last_used(bind_id)?;
     Ok(())
 }
 
@@ -46,6 +63,15 @@ fn is_profile_initialized(user_data_dir: &str) -> bool {
 
 fn resolve_running_pid(last_pid: Option<u32>, user_data_dir: Option<&str>) -> Option<u32> {
     modules::process::resolve_workbuddy_pid(last_pid, user_data_dir)
+}
+
+async fn close_workbuddy_instance(user_data_dir: &str) -> Result<(), String> {
+    let user_data_dir = user_data_dir.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::process::close_workbuddy_instances(&[user_data_dir], 20)
+    })
+    .await
+    .map_err(|error| format!("WorkBuddy 实例停止后台任务失败: {}", error))?
 }
 
 #[tauri::command]
@@ -186,26 +212,34 @@ pub async fn workbuddy_delete_instance(instance_id: String) -> Result<(), String
 
 #[tauri::command]
 pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstanceProfileView, String> {
+    start_workbuddy_instance_with_account(&instance_id, None).await
+}
+
+pub(super) async fn start_workbuddy_instance_with_account(
+    instance_id: &str,
+    switch_account_id: Option<&str>,
+) -> Result<InstanceProfileView, String> {
     modules::process::ensure_workbuddy_launch_path_configured()?;
 
     if instance_id == DEFAULT_INSTANCE_ID {
         let default_dir = modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::workbuddy_instance::load_default_settings()?;
+        let bind_account_id = switch_account_id
+            .map(str::to_owned)
+            .or(default_settings.bind_account_id);
 
-        if let Some(pid) = resolve_running_pid(default_settings.last_pid, None) {
-            modules::process::close_pid(pid, 20)?;
-            let _ = modules::workbuddy_instance::update_default_pid(None)?;
-        }
+        close_workbuddy_instance(&default_dir_str).await?;
+        let _ = modules::workbuddy_instance::update_default_pid(None)?;
 
-        inject_bound_account_for_instance_start(
-            &default_dir_str,
-            default_settings.bind_account_id.as_deref(),
-        )?;
+        inject_bound_account_for_instance_start(&default_dir_str, bind_account_id.as_deref())
+            .await?;
 
         let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid =
-            modules::process::start_workbuddy_default_with_args_with_new_window(&extra_args, true)?;
+        let pid = modules::platform_account_proxy::launch(
+            "workbuddy", bind_account_id.as_deref(),
+            || modules::process::start_workbuddy_default_with_args_with_new_window(&extra_args, true),
+        ).await?;
         let _ = modules::workbuddy_instance::update_default_pid(Some(pid))?;
         let running_pid = resolve_running_pid(Some(pid), None);
 
@@ -215,7 +249,7 @@ pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstancePro
             user_data_dir: default_dir_str,
             working_dir: None,
             extra_args: default_settings.extra_args,
-            bind_account_id: default_settings.bind_account_id,
+            bind_account_id,
             created_at: 0,
             last_launched_at: None,
             last_pid: running_pid,
@@ -233,22 +267,24 @@ pub async fn workbuddy_start_instance(instance_id: String) -> Result<InstancePro
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
 
-    if let Some(pid) = resolve_running_pid(instance.last_pid, Some(&instance.user_data_dir)) {
-        modules::process::close_pid(pid, 20)?;
-        let _ = modules::workbuddy_instance::update_instance_pid(&instance.id, None)?;
-    }
+    close_workbuddy_instance(&instance.user_data_dir).await?;
+    let _ = modules::workbuddy_instance::update_instance_pid(&instance.id, None)?;
 
     inject_bound_account_for_instance_start(
         &instance.user_data_dir,
         instance.bind_account_id.as_deref(),
-    )?;
+    )
+    .await?;
 
     let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid = modules::process::start_workbuddy_with_args_with_new_window(
+    let pid = modules::platform_account_proxy::launch(
+        "workbuddy", instance.bind_account_id.as_deref(),
+        || modules::process::start_workbuddy_with_args_with_new_window(
         &instance.user_data_dir,
         &extra_args,
         true,
-    )?;
+    ),
+    ).await?;
 
     let updated = modules::workbuddy_instance::update_instance_after_start(&instance.id, pid)?;
     let running_pid = resolve_running_pid(Some(pid), Some(&updated.user_data_dir));
@@ -264,9 +300,7 @@ pub async fn workbuddy_stop_instance(instance_id: String) -> Result<InstanceProf
         let default_dir = modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::workbuddy_instance::load_default_settings()?;
-        if let Some(pid) = resolve_running_pid(default_settings.last_pid, None) {
-            modules::process::close_pid(pid, 20)?;
-        }
+        close_workbuddy_instance(&default_dir_str).await?;
         let _ = modules::workbuddy_instance::update_default_pid(None)?;
         return Ok(InstanceProfileView {
             id: DEFAULT_INSTANCE_ID.to_string(),
@@ -292,9 +326,7 @@ pub async fn workbuddy_stop_instance(instance_id: String) -> Result<InstanceProf
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
 
-    if let Some(pid) = resolve_running_pid(instance.last_pid, Some(&instance.user_data_dir)) {
-        modules::process::close_pid(pid, 20)?;
-    }
+    close_workbuddy_instance(&instance.user_data_dir).await?;
     let updated = modules::workbuddy_instance::update_instance_pid(&instance.id, None)?;
     let initialized = is_profile_initialized(&updated.user_data_dir);
     Ok(InstanceProfileView::from_profile(
@@ -335,18 +367,17 @@ pub async fn workbuddy_open_instance_window(instance_id: String) -> Result<(), S
 #[tauri::command]
 pub async fn workbuddy_close_all_instances() -> Result<(), String> {
     let store = modules::workbuddy_instance::load_instance_store()?;
-    let default_settings = modules::workbuddy_instance::load_default_settings()?;
-
-    if let Some(pid) = resolve_running_pid(default_settings.last_pid, None) {
-        let _ = modules::process::close_pid(pid, 20);
-    }
-
+    let default_dir = modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
+    let mut target_dirs: Vec<String> = Vec::new();
+    target_dirs.push(default_dir.to_string_lossy().to_string());
     for instance in &store.instances {
-        if let Some(pid) = resolve_running_pid(instance.last_pid, Some(&instance.user_data_dir)) {
-            let _ = modules::process::close_pid(pid, 20);
+        let dir = instance.user_data_dir.trim();
+        if !dir.is_empty() {
+            target_dirs.push(dir.to_string());
         }
     }
 
+    modules::process::close_workbuddy_instances(&target_dirs, 20)?;
     let _ = modules::workbuddy_instance::clear_all_pids();
     Ok(())
 }

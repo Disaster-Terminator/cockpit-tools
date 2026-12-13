@@ -1,9 +1,19 @@
+import {
+  DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES,
+  MAX_QUOTA_RESET_COOLDOWN_MINUTES,
+  isValidQuotaResetCooldownMinutes,
+  normalizeQuotaResetCooldownMinutes,
+} from '../utils/wakeupQuotaResetCooldown';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { LOCAL_HISTORY_TIMEOUT, useLocalHistory, type LocalHistoryRead } from '../hooks/useLocalHistory';
 import { confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Plus, Pencil, Trash2, Power, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
+import { getAntigravityTierBadge } from '../utils/account';
 import { useAccountStore } from '../stores/useAccountStore';
 import { Page } from '../types/navigation';
 import { MultiSelectFilterDropdown, type MultiSelectFilterOption } from '../components/MultiSelectFilterDropdown';
@@ -11,6 +21,8 @@ import {
   collectAntigravityQuotaModelKeys,
   filterAntigravityModelOptions,
   getAntigravityModelDisplayName,
+  getPreferredAntigravityWakeupModelId,
+  DEFAULT_ANTIGRAVITY_WAKEUP_MODEL_ID,
   type AntigravityModelOption,
 } from '../utils/antigravityModels';
 import {
@@ -23,26 +35,36 @@ import {
   type AccountFilterType,
 } from '../utils/accountFilters';
 import { getAccountGroups, type AccountGroup } from '../services/accountGroupService';
+import { formatGoogleValidationUrl } from '../utils/googleValidationUrl';
+import { calculateNextIntervalRuns } from '../utils/antigravityWakeupSchedule';
 import {
   isPrivacyModeEnabledByDefault,
   maskSensitiveValue,
   PRIVACY_MODE_CHANGED_EVENT,
 } from '../utils/privacy';
 import {
-  loadWakeupOfficialLsVersionMode,
-  saveWakeupOfficialLsVersionMode,
-  WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-  type WakeupOfficialLsVersionMode,
-} from '../utils/wakeupOfficialLsVersion';
+  formatWakeupRuntimeError,
+  getWakeupErrorDisplayText,
+  parseWakeupStructuredError,
+  type WakeupStructuredErrorPayload,
+} from '../utils/wakeupRuntimeError';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
+import { useEscClose } from '../hooks/useEscClose';
 import { OverviewTabsHeader } from '../components/OverviewTabsHeader';
+import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
+import {
+  getDefaultWakeupTransportMode,
+  loadAntigravityWakeupState,
+  saveAntigravityWakeupState,
+  WAKEUP_TASKS_UPDATED,
+  type AntigravityWakeupState,
+  type RepeatMode,
+  type ScheduleConfig,
+  type WakeupTask,
+  type WakeupTransportMode,
+} from '../services/antigravityWakeupStateService';
 
-const TASKS_STORAGE_KEY = 'agtools.wakeup.tasks';
-const WAKEUP_ENABLED_KEY = 'agtools.wakeup.enabled';
-const WAKEUP_FORCE_DISABLE_MIGRATION_KEY = 'agtools.wakeup.migration.force_disable_0_8_14';
-const LEGACY_SCHEDULE_KEY = 'agtools.wakeup.schedule';
 const MAX_HISTORY_ITEMS = 100;
-const WAKEUP_ERROR_JSON_PREFIX = 'AG_WAKEUP_ERROR_JSON:';
 const APP_PATH_NOT_FOUND_PREFIX = 'APP_PATH_NOT_FOUND:';
 const UNGROUPED_ACCOUNT_GROUP_FILTER_KEY = '__ungrouped__';
 
@@ -70,9 +92,10 @@ const buildWakeupTestScopeId = () =>
 
 type Translator = (key: string, options?: Record<string, unknown>) => string;
 const getReadableModelLabel = (id: string) => getAntigravityModelDisplayName(id);
+// Match the native scheduler's ASCII case-insensitive lookup.
+const wakeupAccountKey = (email: string) => email.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 
 type TriggerMode = 'scheduled' | 'crontab' | 'quota_reset' | 'startup';
-type RepeatMode = 'daily' | 'weekly' | 'interval';
 
 type TriggerSource = 'scheduled' | 'crontab' | 'quota_reset' | 'startup';
 type HistoryTriggerSource = TriggerSource | 'manual';
@@ -85,36 +108,6 @@ interface WakeupPageProps {
 }
 
 type AvailableModel = AntigravityModelOption;
-
-interface ScheduleConfig {
-  repeatMode: RepeatMode;
-  dailyTimes: string[];
-  weeklyDays: number[];
-  weeklyTimes: string[];
-  intervalHours: number;
-  intervalStartTime: string;
-  intervalEndTime: string;
-  selectedModels: string[];
-  selectedAccounts: string[];
-  crontab?: string;
-  wakeOnReset?: boolean;
-  customPrompt?: string;
-  maxOutputTokens?: number;
-  timeWindowEnabled?: boolean;
-  timeWindowStart?: string;
-  timeWindowEnd?: string;
-  fallbackTimes?: string[];
-  startupDelayMinutes?: number;
-}
-
-interface WakeupTask {
-  id: string;
-  name: string;
-  enabled: boolean;
-  createdAt: number;
-  lastRunAt?: number;
-  schedule: ScheduleConfig;
-}
 
 interface WakeupGeneralConfig {
   language?: string;
@@ -145,40 +138,6 @@ interface WakeupHistoryRecord {
   duration?: number;
 }
 
-type WakeupStructuredErrorKind = 'verification_required' | 'quota' | 'temporary' | 'generic';
-
-interface WakeupStructuredErrorPayload {
-  version?: number;
-  kind?: WakeupStructuredErrorKind;
-  message?: string;
-  errorCode?: number | null;
-  validationUrl?: string | null;
-  trajectoryId?: string | null;
-  errorMessageJson?: string | null;
-  stepJson?: string | null;
-}
-
-const parseWakeupStructuredError = (message?: string | null): WakeupStructuredErrorPayload | null => {
-  if (!message || typeof message !== 'string') return null;
-  if (!message.startsWith(WAKEUP_ERROR_JSON_PREFIX)) return null;
-  const payloadText = message.slice(WAKEUP_ERROR_JSON_PREFIX.length).trim();
-  if (!payloadText) return null;
-  try {
-    const parsed = JSON.parse(payloadText) as WakeupStructuredErrorPayload;
-    if (!parsed || typeof parsed !== 'object') return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-};
-
-const getWakeupErrorDisplayText = (message?: string | null): string => {
-  if (!message) return '';
-  const payload = parseWakeupStructuredError(message);
-  if (!payload) return message;
-  return (payload.message || '').trim() || message;
-};
-
 interface WakeupInvokeResult {
   reply: string;
   promptTokens?: number;
@@ -192,6 +151,7 @@ interface WakeupInvokeResult {
 interface WakeupTaskResultPayload {
   taskId: string;
   lastRunAt: number;
+  persisted?: boolean;
   records: WakeupHistoryRecord[];
 }
 
@@ -203,7 +163,7 @@ const DEFAULT_SCHEDULE: ScheduleConfig = {
   intervalHours: 4,
   intervalStartTime: '07:00',
   intervalEndTime: '22:00',
-  selectedModels: ['gemini-3-flash'],
+  selectedModels: [DEFAULT_ANTIGRAVITY_WAKEUP_MODEL_ID],
   selectedAccounts: [],
   maxOutputTokens: 0,
 };
@@ -243,53 +203,14 @@ const normalizeSchedule = (schedule: ScheduleConfig): ScheduleConfig => {
 
 const normalizeTask = (task: WakeupTask): WakeupTask => ({
   ...task,
+  execution_mode: task.executionMode ?? task.execution_mode ?? task.schedule.executionMode,
+  confirm_timeout_minutes:
+    task.confirmTimeoutMinutes ?? task.confirm_timeout_minutes ?? task.schedule.confirmTimeoutMinutes,
   schedule: normalizeSchedule({ ...DEFAULT_SCHEDULE, ...task.schedule }),
 });
 
-const parseTasks = (raw: string | null): WakeupTask[] => {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as WakeupTask[];
-    return parsed.map((task) => normalizeTask(task));
-  } catch {
-    return [];
-  }
-};
-
-const loadTasks = (defaultTaskName: string): WakeupTask[] => {
-  const rawTasks = localStorage.getItem(TASKS_STORAGE_KEY);
-  if (rawTasks) return parseTasks(rawTasks);
-
-  const legacyRaw = localStorage.getItem(LEGACY_SCHEDULE_KEY);
-  if (!legacyRaw) return [];
-  try {
-    const legacySchedule = JSON.parse(legacyRaw) as Partial<ScheduleConfig> & { enabled?: boolean };
-    const task: WakeupTask = {
-      id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
-      name: defaultTaskName,
-      enabled: legacySchedule.enabled ?? false,
-      createdAt: Date.now(),
-      schedule: normalizeSchedule({ ...DEFAULT_SCHEDULE, ...legacySchedule }),
-    };
-    return [task];
-  } catch {
-    return [];
-  }
-};
-
-const loadHistory = async (): Promise<WakeupHistoryRecord[]> => {
-  try {
-    const records = await invoke<WakeupHistoryRecord[]>('wakeup_load_history');
-    if (!Array.isArray(records)) return [];
-    return records
-      .filter((item) => item && typeof item.timestamp === 'number')
-      .sort((a, b) => b.timestamp - a.timestamp)
-      .slice(0, MAX_HISTORY_ITEMS);
-  } catch (error) {
-    console.error('加载唤醒历史失败:', error);
-    return [];
-  }
-};
+const loadHistory = (retry: boolean): Promise<LocalHistoryRead<WakeupHistoryRecord>> =>
+  invoke('wakeup_load_history', { retry });
 
 const formatErrorMessage = (error: unknown) => {
   if (error instanceof Error) return error.message;
@@ -350,8 +271,7 @@ const parseTimeToMinutes = (value: string | undefined, fallbackMinutes: number) 
   return hour * 60 + minute;
 };
 
-const calculateNextRuns = (config: ScheduleConfig, count: number) => {
-  const now = new Date();
+const calculateNextRuns = (config: ScheduleConfig, count: number, now = new Date()) => {
   const results: Date[] = [];
 
   if (config.repeatMode === 'daily' && config.dailyTimes?.length) {
@@ -387,31 +307,7 @@ const calculateNextRuns = (config: ScheduleConfig, count: number) => {
   } else if (config.repeatMode === 'interval') {
     const startMinutes = parseTimeToMinutes(config.intervalStartTime, 7 * 60);
     const endMinutes = parseTimeToMinutes(config.intervalEndTime, 22 * 60);
-    const intervalHours = Math.max(1, config.intervalHours || 4);
-    const intervalMs = intervalHours * 60 * 60 * 1000;
-
-    for (let dayOffset = 0; dayOffset < 7 && results.length < count; dayOffset += 1) {
-      const baseDate = new Date(now);
-      baseDate.setDate(baseDate.getDate() + dayOffset);
-
-      const windowStart = new Date(baseDate);
-      windowStart.setHours(Math.floor(startMinutes / 60), startMinutes % 60, 0, 0);
-      const windowEnd = new Date(baseDate);
-      windowEnd.setHours(Math.floor(endMinutes / 60), endMinutes % 60, 0, 0);
-      if (startMinutes > endMinutes) {
-        windowEnd.setDate(windowEnd.getDate() + 1);
-      }
-
-      for (
-        let candidate = new Date(windowStart);
-        candidate <= windowEnd && results.length < count;
-        candidate = new Date(candidate.getTime() + intervalMs)
-      ) {
-        if (candidate > now) {
-          results.push(new Date(candidate));
-        }
-      }
-    }
+    return calculateNextIntervalRuns(startMinutes, endMinutes, config.intervalHours || 4, count, now);
   }
 
   return results.slice(0, count);
@@ -585,11 +481,11 @@ const isCrontabMatch = (parsed: ParsedCrontab, date: Date): boolean => {
   return dayOfMonthMatch || dayOfWeekMatch;
 };
 
-const calculateCrontabNextRuns = (crontab: string, count: number) => {
+const calculateCrontabNextRuns = (crontab: string, count: number, now = new Date()) => {
   try {
     const parsed = parseCrontabExpression(crontab);
     const results: Date[] = [];
-    const candidate = new Date();
+    const candidate = new Date(now);
     candidate.setSeconds(0, 0);
     candidate.setMinutes(candidate.getMinutes() + 1);
 
@@ -656,24 +552,47 @@ const getTriggerMode = (task: WakeupTask): TriggerMode => {
   return 'scheduled';
 };
 
+const buildWakeupTaskQueue = (tasks: WakeupTask[], now = new Date()) =>
+  tasks.map((task) => {
+    const mode = getTriggerMode(task);
+    const nextRun = mode === 'scheduled'
+      ? calculateNextRuns(task.schedule, 1, now)[0]
+      : mode === 'crontab' && task.schedule.crontab
+        ? calculateCrontabNextRuns(task.schedule.crontab, 1, now)[0]
+        : undefined;
+    return { task, mode, nextRun };
+  }).sort((left, right) =>
+    Number(right.task.enabled) - Number(left.task.enabled)
+    || (left.nextRun?.getTime() ?? Number.MAX_SAFE_INTEGER) - (right.nextRun?.getTime() ?? Number.MAX_SAFE_INTEGER),
+  );
+
 export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   const { t, i18n } = useTranslation();
-  const { accounts, currentAccount, fetchAccounts, fetchCurrentAccount } = useAccountStore();
+  const antigravityRuntimeTarget = useAntigravityRuntimeTarget();
+  const { accounts, currentAccountsByTarget, fetchAccounts, fetchCurrentAccount } = useAccountStore();
+  const currentAccount = currentAccountsByTarget[antigravityRuntimeTarget] ?? null;
   const locale = i18n.language || 'zh-CN';
-  const [tasks, setTasks] = useState<WakeupTask[]>(() => loadTasks(t('wakeup.defaultTaskName')));
-  const [wakeupEnabled, setWakeupEnabled] = useState(() => {
-    if (localStorage.getItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY) !== '1') {
-      localStorage.setItem(WAKEUP_ENABLED_KEY, 'false');
-      localStorage.setItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY, '1');
-      return false;
-    }
-    const raw = localStorage.getItem(WAKEUP_ENABLED_KEY);
-    return raw ? raw === 'true' : false;
-  });
+  const [tasks, setTasks] = useState<WakeupTask[]>([]);
+  const [wakeupEnabled, setWakeupEnabled] = useState(false);
+  const [rulesLoading, setRulesLoading] = useState(true);
+  const [savingTask, setSavingTask] = useState(false);
+  const rulesRef = useRef<AntigravityWakeupState | null>(null);
+  const rulesQueue = useRef<Promise<void>>(Promise.resolve());
   const [availableModels, setAvailableModels] = useState<AvailableModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone?: NoticeTone } | null>(null);
-  const [historyRecords, setHistoryRecords] = useState<WakeupHistoryRecord[]>([]);
+  const {
+    records: committedHistory, loading: historyLoading, error: historyReadError,
+    migrationPending: historyMigrating, refresh: refreshHistory, cleared: clearVisibleHistory,
+  } = useLocalHistory(loadHistory);
+  const [unsavedHistory, setUnsavedHistory] = useState<WakeupHistoryRecord[]>([]);
+  const [historyClearError, setHistoryClearError] = useState<string | null>(null);
+  const historyRecords = useMemo(() => {
+    if (unsavedHistory.length === 0) return committedHistory;
+    const savedIds = new Set(committedHistory.map(record => record.id));
+    return [...unsavedHistory.filter(record => !savedIds.has(record.id)), ...committedHistory]
+      .sort((a, b) => b.timestamp - a.timestamp).slice(0, MAX_HISTORY_ITEMS);
+  }, [committedHistory, unsavedHistory]);
   const [testing, setTesting] = useState(false);
   const [showTestModal, setShowTestModal] = useState(false);
   const {
@@ -701,6 +620,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   const [formIntervalStart, setFormIntervalStart] = useState('07:00');
   const [formIntervalEnd, setFormIntervalEnd] = useState('22:00');
   const [formSelectedModels, setFormSelectedModels] = useState<string[]>([]);
+  const [defaultTransportMode, setDefaultTransportMode] = useState<WakeupTransportMode>();
+  const [formTransportMode, setFormTransportMode] = useState<WakeupTransportMode>();
   const [formSelectedAccounts, setFormSelectedAccounts] = useState<string[]>([]);
   const [formCustomPrompt, setFormCustomPrompt] = useState('');
   const [formMaxOutputTokens, setFormMaxOutputTokens] = useState(0);
@@ -710,6 +631,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     'immediate',
   );
   const [formStartupDelayMinutes, setFormStartupDelayMinutes] = useState('1');
+  const [formExecutionMode, setFormExecutionMode] = useState<'auto' | 'confirm'>('auto');
+  const [formConfirmTimeoutMinutes, setFormConfirmTimeoutMinutes] = useState(5);
   const {
     message: formError,
     scrollKey: formErrorScrollKey,
@@ -717,6 +640,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     clear: clearFormError,
   } = useModalErrorState('');
   const [formTimeWindowEnabled, setFormTimeWindowEnabled] = useState(false);
+  const [formWeeklyResetOnly, setFormWeeklyResetOnly] = useState(false);
+  const [formQuotaResetCooldownMinutes, setFormQuotaResetCooldownMinutes] = useState(String(DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES));
   const [formTimeWindowStart, setFormTimeWindowStart] = useState('09:00');
   const [formTimeWindowEnd, setFormTimeWindowEnd] = useState('18:00');
   const [formFallbackTimes, setFormFallbackTimes] = useState<string[]>(['07:00']);
@@ -724,6 +649,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   const [customWeeklyTime, setCustomWeeklyTime] = useState('');
   const [customFallbackTime, setCustomFallbackTime] = useState('');
   const [testSelectedModels, setTestSelectedModels] = useState<string[]>([]);
+  const [testTransportMode, setTestTransportMode] = useState<WakeupTransportMode>();
   const [testSelectedAccounts, setTestSelectedAccounts] = useState<string[]>([]);
   const [testCustomPrompt, setTestCustomPrompt] = useState('');
   const [testMaxOutputTokens, setTestMaxOutputTokens] = useState(0);
@@ -736,11 +662,77 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   const [formTypeFilter, setFormTypeFilter] = useState<AccountFilterType[]>([]);
   const [formTagFilter, setFormTagFilter] = useState<string[]>([]);
   const [formGroupFilter, setFormGroupFilter] = useState<string[]>([]);
-  const [officialLsVersionMode, setOfficialLsVersionMode] = useState<WakeupOfficialLsVersionMode>(
-    () => loadWakeupOfficialLsVersionMode(),
-  );
+
+  const [acpRuntimeStatus, setAcpRuntimeStatus] = useState<'checking' | 'ready' | 'unavailable'>('checking');
+  const testingWithAcp = (testTransportMode ?? defaultTransportMode) === 'acp';
+  const editingWithAcp = (formTransportMode ?? defaultTransportMode) === 'acp';
+  const checkAcpRuntime = (showTestModal && testingWithAcp) || (showModal && editingWithAcp);
+
+  useEffect(() => {
+    if (!checkAcpRuntime) return;
+    let active = true;
+    setAcpRuntimeStatus('checking');
+    void invoke('wakeup_ensure_runtime_ready', { transportMode: 'acp' }).then(
+      () => { if (active) setAcpRuntimeStatus('ready'); },
+      () => { if (active) setAcpRuntimeStatus('unavailable'); },
+    );
+    return () => { active = false; };
+  }, [checkAcpRuntime]);
 
   const tasksRef = useRef(tasks);
+
+  useEffect(() => {
+    let active = true;
+    // The lookup controls the displayed selection only. Unset modes are resolved by Rust.
+    void getDefaultWakeupTransportMode().then((mode) => {
+      if (active) setDefaultTransportMode(mode);
+    }).catch((error: unknown) => {
+      console.warn('[WakeupTasks] Default transport lookup failed:', error);
+    });
+    return () => { active = false; };
+  }, []);
+
+  const applyRules = useCallback((loaded: AntigravityWakeupState) => {
+    const current = rulesRef.current;
+    if (current && loaded.rulesRevision < current.rulesRevision) return;
+    const currentRuns = current && loaded.rulesRevision === current.rulesRevision
+      ? new Map(current.tasks.map((task) => [task.id, task.lastRunAt]))
+      : new Map<string, number | undefined>();
+    const tasks = loaded.tasks.map((task) => {
+      const lastRunAt = currentRuns.get(task.id);
+      return normalizeTask(lastRunAt && lastRunAt > (task.lastRunAt ?? 0) ? { ...task, lastRunAt } : task);
+    });
+    rulesRef.current = { ...loaded, tasks };
+    tasksRef.current = tasks;
+    setTasks(tasks);
+    setWakeupEnabled(loaded.enabled);
+  }, []);
+
+  const updateRules = useCallback((
+    change: (current: AntigravityWakeupState) => AntigravityWakeupState,
+  ): Promise<void> => {
+    const write = rulesQueue.current.then(async () => {
+      const current = rulesRef.current ?? await loadAntigravityWakeupState();
+      const next = change(current);
+      if (next === current) return;
+      // Emit only canonical camelCase fields. Older WebView data is accepted
+      // by the native initializer through serde aliases.
+      const tasks = next.tasks.map(({ execution_mode, confirm_timeout_minutes, ...task }) => ({
+        ...task,
+        executionMode: execution_mode ?? task.executionMode,
+        confirmTimeoutMinutes: confirm_timeout_minutes ?? task.confirmTimeoutMinutes,
+      }));
+      applyRules(await saveAntigravityWakeupState(
+        next.enabled, tasks, current.rulesRevision,
+      ));
+    });
+    rulesQueue.current = write.catch(() => {});
+    return write;
+  }, [applyRules]);
+
+  const reportRulesSaveError = useCallback((error: unknown) => {
+    setNotice({ text: t('wakeup.notice.stateSaveFailed', { error: formatErrorMessage(error) }), tone: 'error' });
+  }, [t]);
   const wakeupEnabledRef = useRef(wakeupEnabled);
   const activeTestRunTokenRef = useRef(0);
   const activeTestScopeIdRef = useRef<string | null>(null);
@@ -915,11 +907,21 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     () => filteredFormAccounts.map((account) => account.email),
     [filteredFormAccounts],
   );
-  const formSelectedAccountSet = useMemo(() => new Set(formSelectedAccounts), [formSelectedAccounts]);
+  const formSelectedAccountSet = useMemo(
+    () => new Set(formSelectedAccounts.map(wakeupAccountKey)),
+    [formSelectedAccounts],
+  );
+  const formAvailableAccountSet = useMemo(
+    () => new Set(accountEmails.map(wakeupAccountKey)),
+    [accountEmails],
+  );
+  const unlistedFormAccounts = formSelectedAccounts.filter(
+    (email) => !formAvailableAccountSet.has(wakeupAccountKey(email)),
+  );
   const formSelectedVisibleAccountsCount = useMemo(
     () =>
       filteredFormAccountEmails.reduce(
-        (count, email) => (formSelectedAccountSet.has(email) ? count + 1 : count),
+        (count, email) => (formSelectedAccountSet.has(wakeupAccountKey(email)) ? count + 1 : count),
         0,
       ),
     [filteredFormAccountEmails, formSelectedAccountSet],
@@ -966,6 +968,10 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     clearTestModalError();
     setShowTestModal(false);
   }, [cancelImmediateTest, clearTestModalError, testing]);
+
+  useEscClose(showTestModal, closeTestModal);
+  useEscClose(showHistoryModal, () => setShowHistoryModal(false));
+  useEscClose(showModal, () => setShowModal(false));
   const modelById = useMemo(() => {
     const map = new Map<string, AvailableModel>();
     filteredModels.forEach((model) => map.set(model.id, model));
@@ -983,14 +989,6 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     (value?: string | null) => maskSensitiveValue(value, privacyModeEnabled),
     [privacyModeEnabled],
   );
-  const handleOfficialLsVersionModeChange = useCallback((value: string) => {
-    const nextMode =
-      value === 'lt_1_21_6'
-        ? 'lt_1_21_6'
-        : 'gte_1_21_6';
-    setOfficialLsVersionMode(nextMode);
-    saveWakeupOfficialLsVersionMode(nextMode);
-  }, []);
 
   useEffect(() => {
     tasksRef.current = tasks;
@@ -1006,35 +1004,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
 
   useEffect(() => {
     fetchAccounts();
-    fetchCurrentAccount();
-  }, [fetchAccounts, fetchCurrentAccount]);
-
-  useEffect(() => {
-    const syncMode = () => {
-      setOfficialLsVersionMode(loadWakeupOfficialLsVersionMode());
-    };
-    const handleModeChanged = (event: Event) => {
-      const detail = (event as CustomEvent<WakeupOfficialLsVersionMode>).detail;
-      if (detail === 'lt_1_21_6' || detail === 'gte_1_21_6') {
-        setOfficialLsVersionMode(detail);
-        return;
-      }
-      syncMode();
-    };
-
-    window.addEventListener(
-      WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-      handleModeChanged as EventListener,
-    );
-    window.addEventListener('focus', syncMode);
-    return () => {
-      window.removeEventListener(
-        WAKEUP_OFFICIAL_LS_VERSION_CHANGED_EVENT,
-        handleModeChanged as EventListener,
-      );
-      window.removeEventListener('focus', syncMode);
-    };
-  }, []);
+    fetchCurrentAccount(antigravityRuntimeTarget);
+  }, [antigravityRuntimeTarget, fetchAccounts, fetchCurrentAccount]);
 
   useEffect(() => {
     if (!showModal && !showTestModal) return;
@@ -1057,31 +1028,25 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   }, [showModal, showTestModal]);
 
   useEffect(() => {
-    localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(tasks));
-    // 触发事件通知设置页面
-    window.dispatchEvent(new Event('wakeup-tasks-updated'));
-  }, [tasks]);
-
-  useEffect(() => {
-    localStorage.setItem(WAKEUP_ENABLED_KEY, String(wakeupEnabled));
-  }, [wakeupEnabled]);
-
-  // 唤醒历史现在由后端存储，组件加载时异步加载
-  useEffect(() => {
-    loadHistory().then(setHistoryRecords);
-  }, []);
-
-  useEffect(() => {
-    invoke('set_wakeup_override', { enabled: wakeupEnabled }).catch((error) => {
-      console.error('唤醒互斥通知失败:', error);
-    });
-  }, [wakeupEnabled]);
-
-  useEffect(() => {
-    invoke('wakeup_set_official_ls_version_mode', { mode: officialLsVersionMode }).catch((error) => {
-      console.error('同步官方 LS 版本模式失败:', error);
-    });
-  }, [officialLsVersionMode]);
+    let disposed = false;
+    const reload = () => {
+      void loadAntigravityWakeupState().then((loaded) => {
+        if (!disposed) applyRules(loaded);
+      }).catch((error) => {
+        if (!disposed) {
+          setNotice({ text: t('wakeup.notice.stateLoadFailed', { error: formatErrorMessage(error) }), tone: 'error' });
+        }
+      }).finally(() => {
+        if (!disposed) setRulesLoading(false);
+      });
+    };
+    reload();
+    window.addEventListener(WAKEUP_TASKS_UPDATED, reload);
+    return () => {
+      disposed = true;
+      window.removeEventListener(WAKEUP_TASKS_UPDATED, reload);
+    };
+  }, [applyRules, t]);
 
   useEffect(() => {
     const validGroupIds = new Set(accountGroups.map((group) => group.id));
@@ -1116,23 +1081,20 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   }, []);
 
   useEffect(() => {
-    invoke('wakeup_sync_state', {
-      enabled: wakeupEnabled,
-      tasks,
-      officialLsVersionMode,
-    }).catch((error) => {
-      console.error('[WakeupTasks] 同步唤醒任务状态失败:', error);
-    });
-  }, [officialLsVersionMode, tasks, wakeupEnabled]);
-
-  useEffect(() => {
     const handleTaskResult = (event: Event) => {
       const custom = event as CustomEvent<WakeupTaskResultPayload>;
       if (!custom.detail) return;
-      const { taskId, lastRunAt, records } = custom.detail;
-      setTasks((prev) => prev.map((task) => (task.id === taskId ? { ...task, lastRunAt } : task)));
+      const { taskId, lastRunAt, records, persisted } = custom.detail;
+      if (persisted !== false && rulesRef.current) {
+        applyRules({
+          ...rulesRef.current,
+          tasks: rulesRef.current.tasks.map((task) =>
+            task.id === taskId ? { ...task, lastRunAt } : task
+          ),
+        });
+      }
       if (records?.length) {
-        loadHistory().then(setHistoryRecords);
+        refreshHistory();
       }
     };
 
@@ -1140,7 +1102,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     return () => {
       window.removeEventListener('wakeup-task-result', handleTaskResult as EventListener);
     };
-  }, []);
+  }, [applyRules, refreshHistory]);
 
   useEffect(() => {
     const loadModels = async () => {
@@ -1171,49 +1133,6 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   }, [accounts, currentAccount?.id, quotaModelKeys, t]);
 
   useEffect(() => {
-    if (tasks.length === 0) return;
-    if (accountEmails.length === 0 && filteredModels.length === 0) return;
-
-    let changed = false;
-    const modelIds = filteredModels.map((model) => model.id);
-    const nextTasks = tasks.map((task) => {
-      let nextSchedule = normalizeSchedule({ ...DEFAULT_SCHEDULE, ...task.schedule });
-      if (accountEmails.length > 0) {
-        const nextAccounts = nextSchedule.selectedAccounts.filter((email) =>
-          accountEmails.includes(email)
-        );
-        if (nextAccounts.length === 0) {
-          nextAccounts.push(accountEmails[0]);
-        }
-        if (nextAccounts.join('|') !== nextSchedule.selectedAccounts.join('|')) {
-          nextSchedule = { ...nextSchedule, selectedAccounts: nextAccounts };
-          changed = true;
-        }
-      }
-
-      if (modelIds.length > 0) {
-        const nextModels = nextSchedule.selectedModels.filter((id) => modelIds.includes(id));
-        if (nextModels.length === 0) {
-          nextModels.push(modelIds[0]);
-        }
-        if (nextModels.join('|') !== nextSchedule.selectedModels.join('|')) {
-          nextSchedule = { ...nextSchedule, selectedModels: nextModels };
-          changed = true;
-        }
-      }
-
-      if (nextSchedule !== task.schedule) {
-        return { ...task, schedule: nextSchedule };
-      }
-      return task;
-    });
-
-    if (changed) {
-      setTasks(nextTasks);
-    }
-  }, [tasks, accountEmails, filteredModels]);
-
-  useEffect(() => {
     if (filteredModels.length === 0) {
       setTestSelectedModels([]);
       return;
@@ -1221,7 +1140,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setTestSelectedModels((prev) => {
       const next = prev.filter((id) => filteredModels.some((model) => model.id === id));
       if (next.length === 0) {
-        return [filteredModels[0].id];
+        return [getPreferredAntigravityWakeupModelId(filteredModels)];
       }
       return next;
     });
@@ -1253,7 +1172,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
 
   function appendHistoryRecords(records: WakeupHistoryRecord[]) {
     if (records.length === 0) return;
-    setHistoryRecords((prev) => {
+    setUnsavedHistory((prev) => {
       const next = [...records, ...prev];
       next.sort((a, b) => b.timestamp - a.timestamp);
       return next.slice(0, MAX_HISTORY_ITEMS);
@@ -1261,11 +1180,13 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   }
 
   const clearHistoryRecords = async () => {
+    setHistoryClearError(null);
     try {
       await invoke('wakeup_clear_history');
-      setHistoryRecords([]);
+      setUnsavedHistory([]);
+      clearVisibleHistory();
     } catch (error) {
-      console.error('清空唤醒历史失败:', error);
+      setHistoryClearError(String(error));
     }
   };
 
@@ -1297,35 +1218,6 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     }
   };
 
-  const ensureWakeupRuntimeReady = async (options?: { reportToTestModal?: boolean }): Promise<boolean> => {
-    try {
-      await invoke('wakeup_ensure_runtime_ready', { officialLsVersionMode });
-      return true;
-    } catch (error) {
-      const message = formatErrorMessage(error);
-      if (isAntigravityPathMissingError(message)) {
-        window.dispatchEvent(
-          new CustomEvent('app-path-missing', {
-            detail: { app: 'antigravity', retry: { kind: 'default' } },
-          }),
-        );
-        const pathErrorText = t('appPath.modal.desc', { app: 'Antigravity' });
-        if (options?.reportToTestModal) {
-          reportTestModalError(pathErrorText);
-        } else {
-          setNotice({ text: pathErrorText, tone: 'warning' });
-        }
-        return false;
-      }
-      if (options?.reportToTestModal) {
-        reportTestModalError(message);
-      } else {
-        setNotice({ text: message, tone: 'error' });
-      }
-      return false;
-    }
-  };
-
   const buildWakeupDebugText = (payload: WakeupStructuredErrorPayload, record: WakeupHistoryRecord) => {
     const lines: string[] = [];
     if (payload.trajectoryId) lines.push(`Trajectory ID: ${payload.trajectoryId}`);
@@ -1334,7 +1226,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     if (record.accountEmail) lines.push(`Account: ${maskAccountText(record.accountEmail)}`);
     if (record.modelId) lines.push(`Model: ${record.modelId}`);
     if (record.prompt) lines.push(`Prompt: ${record.prompt}`);
-    if (payload.validationUrl) lines.push(`Validation URL: ${payload.validationUrl}`);
+    const validationUrl = formatGoogleValidationUrl(payload.validationUrl || '', record.accountEmail);
+    if (validationUrl) lines.push(`Validation URL: ${validationUrl}`);
     if (payload.errorMessageJson) lines.push(`Error JSON: ${payload.errorMessageJson}`);
     if (payload.stepJson) lines.push(`Step JSON: ${payload.stepJson}`);
     return lines.join('\n');
@@ -1345,7 +1238,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     const payload = parseWakeupStructuredError(rawMessage);
     const plainText = getWakeupErrorDisplayText(rawMessage);
     if (!payload || record.success) {
-      return plainText;
+      return record.success ? plainText : formatWakeupRuntimeError(plainText, t);
     }
 
     const kind = payload.kind || 'generic';
@@ -1365,6 +1258,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         : plainText;
     const shouldShowErrorCodeMeta = typeof payload.errorCode === 'number' && kind !== 'verification_required';
     const shouldShowTrajectoryMeta = Boolean(payload.trajectoryId);
+    const validationUrl = formatGoogleValidationUrl(payload.validationUrl || '', record.accountEmail);
 
     return (
       <div className={`wakeup-error-panel is-${kind}`}>
@@ -1380,26 +1274,26 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
             )}
           </div>
         ) : null}
-        {payload.validationUrl ? (
+        {validationUrl ? (
           <div className="wakeup-error-link-box">
             <div className="wakeup-error-link-label">{t('wakeup.errorUi.validationUrlLabel')}</div>
-            <div className="wakeup-error-link-value">{payload.validationUrl}</div>
+            <div className="wakeup-error-link-value">{validationUrl}</div>
           </div>
         ) : null}
         <div className="wakeup-error-actions">
-          {payload.validationUrl ? (
+          {validationUrl ? (
             <>
               <button
                 type="button"
                 className="btn btn-primary wakeup-error-btn"
-                onClick={() => openWakeupErrorUrl(payload.validationUrl!)}
+                onClick={() => openWakeupErrorUrl(validationUrl)}
               >
                 {t('wakeup.errorUi.completeVerification')}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary wakeup-error-btn"
-                onClick={() => copyWakeupErrorText(payload.validationUrl!)}
+                onClick={() => copyWakeupErrorText(validationUrl)}
               >
                 {t('wakeup.errorUi.copyValidationUrl')}
               </button>
@@ -1418,7 +1312,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   };
 
   const runImmediateTest = async () => {
-    if (testing) return;
+    if (activeTestScopeIdRef.current) return;
     clearTestModalError();
     const models = testSelectedModels;
     if (models.length === 0) {
@@ -1428,11 +1322,6 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     const selectedAccounts = resolveAccounts(testSelectedAccounts);
     if (selectedAccounts.length === 0) {
       reportTestModalError(t('wakeup.notice.testMissingAccount'));
-      return;
-    }
-
-    const runtimeReady = await ensureWakeupRuntimeReady({ reportToTestModal: true });
-    if (!runtimeReady) {
       return;
     }
 
@@ -1464,9 +1353,9 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
             accountId: account.id,
             model,
             prompt: trimmedPrompt,
-            maxOutputTokens: resolvedMaxTokens,
+            maxOutputTokens: testingWithAcp ? 0 : resolvedMaxTokens,
             cancelScopeId,
-            officialLsVersionMode,
+            transportMode: testTransportMode,
           }),
         });
       });
@@ -1513,11 +1402,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
           if (activeTestRunTokenRef.current !== runToken) {
             return;
           }
-          const latest = await loadHistory();
-          if (activeTestRunTokenRef.current !== runToken) {
-            return;
-          }
-          setHistoryRecords(latest);
+          refreshHistory();
         } catch (error) {
           console.error('写入唤醒历史失败:', error);
           if (activeTestRunTokenRef.current !== runToken) {
@@ -1530,7 +1415,13 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         return;
       }
       if (failed.length > 0) {
-        reportTestModalError(t('wakeup.notice.testFailed', { count: failed.length }));
+        const reason = formatErrorMessage(failed[0].reason);
+        const runtimeError = isAntigravityPathMissingError(reason)
+          ? t('appPath.modal.desc', { app: 'Antigravity IDE' })
+          : formatWakeupRuntimeError(reason, t);
+        reportTestModalError(
+          runtimeError !== reason ? runtimeError : t('wakeup.notice.testFailed', { count: failed.length }),
+        );
       } else {
         clearTestModalError();
         setShowTestModal(false);
@@ -1557,7 +1448,9 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       return `${t('wakeup.triggerSource.startup')} +${schedule.startupDelayMinutes}${t('settings.general.minutes')}`;
     }
     if (schedule.wakeOnReset) {
-      return t('wakeup.format.quotaReset');
+      return schedule.weeklyResetOnly
+        ? t('wakeup.form.weeklyQuotaResetOnly')
+        : t('wakeup.format.quotaResetCooldown', { minutes: normalizeQuotaResetCooldownMinutes(schedule.quotaResetCooldownMinutes) });
     }
     if (schedule.crontab) {
       return t('wakeup.format.crontab', { expr: schedule.crontab });
@@ -1584,8 +1477,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     });
   };
 
-  const getNextRunLabel = (task: WakeupTask) => {
-    const mode = getTriggerMode(task);
+  const getNextRunLabel = (task: WakeupTask, mode: TriggerMode, nextRun: Date | undefined) => {
     if (mode === 'startup') {
       const delayMinutes = normalizeStartupDelayMinutes(task.schedule.startupDelayMinutes) ?? 0;
       if (delayMinutes <= 0) {
@@ -1593,23 +1485,12 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       }
       return `${t('wakeup.triggerSource.startup')} +${delayMinutes}${t('settings.general.minutes')}`;
     }
-    if (mode === 'quota_reset') return t('wakeup.format.none');
-    if (mode === 'crontab') {
-      const nextRuns = calculateCrontabNextRuns(task.schedule.crontab || '', 1);
-      if (!task.schedule.crontab) return t('wakeup.format.none');
-      if (nextRuns.length === 0) return t('wakeup.format.invalidCrontab');
-      return formatRunTime(nextRuns[0], locale, t);
-    }
-    const nextRuns = calculateNextRuns(task.schedule, 1);
-    if (!nextRuns.length) return t('wakeup.format.none');
-    return formatRunTime(nextRuns[0], locale, t);
+    if (nextRun) return formatRunTime(nextRun, locale, t);
+    return t(mode === 'crontab' ? 'wakeup.format.invalidCrontab' : 'wakeup.format.none');
   };
 
-  const openCreateModal = async () => {
-    // 先检查路径是否已配置
-    const runtimeReady = await ensureWakeupRuntimeReady();
-    if (!runtimeReady) return;
-
+  const openCreateModal = () => {
+    setFormTransportMode(undefined);
     setEditingTaskId(null);
     setFormName(t('wakeup.newTaskName'));
     setFormEnabled(true);
@@ -1621,7 +1502,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setFormIntervalHours(4);
     setFormIntervalStart('07:00');
     setFormIntervalEnd('22:00');
-    setFormSelectedModels(filteredModels.length ? [filteredModels[0].id] : []);
+    setFormSelectedModels(filteredModels.length ? [getPreferredAntigravityWakeupModelId(filteredModels)] : []);
     setFormSelectedAccounts(accountEmails.length ? [accountEmails[0]] : []);
     setFormAccountSearchQuery('');
     setFormTypeFilter([]);
@@ -1633,7 +1514,11 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setFormCrontabError('');
     setFormStartupDelayMode('immediate');
     setFormStartupDelayMinutes('1');
+    setFormExecutionMode('auto');
+    setFormConfirmTimeoutMinutes(5);
     setFormTimeWindowEnabled(false);
+    setFormWeeklyResetOnly(false);
+    setFormQuotaResetCooldownMinutes(String(DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES));
     setFormTimeWindowStart('09:00');
     setFormTimeWindowEnd('18:00');
     setFormFallbackTimes(['07:00']);
@@ -1648,6 +1533,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     const schedule = normalizeSchedule({ ...DEFAULT_SCHEDULE, ...task.schedule });
     const triggerMode = getTriggerMode(task);
 
+    setFormTransportMode(schedule.transportMode);
     setEditingTaskId(task.id);
     setFormName(task.name);
     setFormEnabled(task.enabled);
@@ -1659,12 +1545,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setFormIntervalHours(schedule.intervalHours || 4);
     setFormIntervalStart(schedule.intervalStartTime || '07:00');
     setFormIntervalEnd(schedule.intervalEndTime || '22:00');
-    setFormSelectedModels(
-      schedule.selectedModels.length ? schedule.selectedModels.filter((id) => modelById.has(id)) : []
-    );
-    setFormSelectedAccounts(
-      schedule.selectedAccounts.length ? schedule.selectedAccounts.filter((email) => accountEmails.includes(email)) : []
-    );
+    setFormSelectedModels([...schedule.selectedModels]);
+    setFormSelectedAccounts([...schedule.selectedAccounts]);
     setFormAccountSearchQuery('');
     setFormTypeFilter([]);
     setFormTagFilter([]);
@@ -1677,9 +1559,13 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setFormStartupDelayMode(startupDelayMinutes > 0 ? 'delayed' : 'immediate');
     setFormStartupDelayMinutes(String(startupDelayMinutes > 0 ? startupDelayMinutes : 1));
     setFormTimeWindowEnabled(Boolean(schedule.timeWindowEnabled));
+    setFormWeeklyResetOnly(Boolean(schedule.weeklyResetOnly));
+    setFormQuotaResetCooldownMinutes(String(normalizeQuotaResetCooldownMinutes(schedule.quotaResetCooldownMinutes)));
     setFormTimeWindowStart(schedule.timeWindowStart || '09:00');
     setFormTimeWindowEnd(schedule.timeWindowEnd || '18:00');
     setFormFallbackTimes(schedule.fallbackTimes?.length ? [...schedule.fallbackTimes] : ['07:00']);
+    setFormExecutionMode(task.execution_mode || 'auto');
+    setFormConfirmTimeoutMinutes(task.confirm_timeout_minutes || 5);
     setCustomDailyTime('');
     setCustomWeeklyTime('');
     setCustomFallbackTime('');
@@ -1811,19 +1697,21 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
 
   const selectVisibleFormAccounts = useCallback(() => {
     setFormSelectedAccounts((prev) => {
-      const next = new Set(prev);
-      filteredFormAccountEmails.forEach((email) => next.add(email));
-      return Array.from(next);
+      const selected = new Set(prev.map(wakeupAccountKey));
+      const next = [...prev];
+      for (const email of filteredFormAccountEmails) {
+        const key = wakeupAccountKey(email);
+        if (selected.has(key)) continue;
+        selected.add(key);
+        next.push(email);
+      }
+      return next;
     });
   }, [filteredFormAccountEmails]);
 
   const clearVisibleFormAccounts = useCallback(() => {
-    setFormSelectedAccounts((prev) => {
-      if (prev.length === 0) return prev;
-      const next = new Set(prev);
-      filteredFormAccountEmails.forEach((email) => next.delete(email));
-      return Array.from(next);
-    });
+    const visible = new Set(filteredFormAccountEmails.map(wakeupAccountKey));
+    setFormSelectedAccounts((prev) => prev.filter((email) => !visible.has(wakeupAccountKey(email))));
   }, [filteredFormAccountEmails]);
 
   const toggleAllFormAccountsSelection = useCallback(() => {
@@ -1942,19 +1830,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         const oldValue = config.auto_refresh_minutes;
         
         // 更新配置
-        await invoke('save_general_config', {
-          language: config.language,
-          theme: config.theme,
+        await invoke('save_refresh_interval_config', {
           autoRefreshMinutes: minMinutes,
-          codexAutoRefreshMinutes: config.codex_auto_refresh_minutes ?? 10,
-          closeBehavior: config.close_behavior || 'ask',
-          opencodeAppPath: config.opencode_app_path ?? '',
-          antigravityAppPath: config.antigravity_app_path ?? '',
-          codexAppPath: config.codex_app_path ?? '',
-          vscodeAppPath: config.vscode_app_path ?? '',
-          opencodeSyncOnSwitch: config.opencode_sync_on_switch ?? false,
-          opencodeAuthOverwriteOnSwitch: config.opencode_auth_overwrite_on_switch ?? false,
-          codexLaunchOnSwitch: config.codex_launch_on_switch ?? true,
         });
         
         // 触发配置更新事件（让 useAutoRefresh 重新设置定时器）
@@ -1993,6 +1870,15 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   };
 
   const handleSaveTask = async () => {
+    if (savingTask) return;
+    clearFormError();
+    if (formTriggerMode === 'quota_reset' && !formWeeklyResetOnly &&
+      !isValidQuotaResetCooldownMinutes(Number(formQuotaResetCooldownMinutes))) {
+      reportFormError(t('wakeup.form.quotaResetCooldownInvalid', {
+        min: DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES, max: MAX_QUOTA_RESET_COOLDOWN_MINUTES,
+      }));
+      return;
+    }
     const name = formName.trim();
     if (!name) {
       reportFormError(t('wakeup.notice.nameRequired'));
@@ -2073,9 +1959,13 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       intervalStartTime: formIntervalStart,
       intervalEndTime: formIntervalEnd,
       selectedModels: formSelectedModels,
+      transportMode: formTransportMode,
       selectedAccounts: formSelectedAccounts,
       crontab: formTriggerMode === 'crontab' ? formCrontab.trim() : undefined,
       wakeOnReset: formTriggerMode === 'quota_reset',
+      weeklyResetOnly: formTriggerMode === 'quota_reset' && formWeeklyResetOnly ? true : undefined,
+      quotaResetCooldownMinutes: formTriggerMode === 'quota_reset' && !formWeeklyResetOnly
+        ? Number(formQuotaResetCooldownMinutes) : undefined,
       startupDelayMinutes,
       customPrompt: formCustomPrompt.trim() || undefined,
       maxOutputTokens: normalizeMaxOutputTokens(formMaxOutputTokens, 0),
@@ -2106,15 +1996,24 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         ? tasksRef.current.find((task) => task.id === editingTaskId)?.lastRunAt
         : undefined,
       schedule,
+      execution_mode: formExecutionMode,
+      confirm_timeout_minutes: formExecutionMode === 'confirm' ? formConfirmTimeoutMinutes : 5,
     };
 
-    setTasks((prev) => {
-      const exists = prev.some((task) => task.id === baseTask.id);
-      if (exists) {
-        return prev.map((task) => (task.id === baseTask.id ? baseTask : task));
-      }
-      return [baseTask, ...prev];
-    });
+    setSavingTask(true);
+    try {
+      await updateRules((current) => ({
+        ...current,
+        tasks: current.tasks.some((task) => task.id === baseTask.id)
+          ? current.tasks.map((task) => task.id === baseTask.id ? baseTask : task)
+          : [baseTask, ...current.tasks],
+      }));
+    } catch (error) {
+      reportFormError(t('wakeup.notice.stateSaveFailed', { error: formatErrorMessage(error) }));
+      return;
+    } finally {
+      setSavingTask(false);
+    }
 
     // 如果启用了配额重置模式，确保刷新间隔满足最小要求
     if (formEnabled && formTriggerMode === 'quota_reset') {
@@ -2125,11 +2024,41 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     setNotice({ text: t('wakeup.notice.taskSaved', { name }), tone: 'success' });
   };
 
-  const openTestModal = async () => {
-    // 先检查路径是否已配置
-    const runtimeReady = await ensureWakeupRuntimeReady();
-    if (!runtimeReady) return;
+  const renderWakeupTransport = (
+    mode: WakeupTransportMode | undefined,
+    setMode: (mode: WakeupTransportMode) => void,
+    disabled: boolean,
+  ) => (
+    <div className="wakeup-form-group">
+      <label>{t('wakeup.form.transportMode')}</label>
+      <div className="wakeup-toggle-group wakeup-transport-options" role="group" aria-label={t('wakeup.form.transportMode')}>
+        {([
+          ['acp', 'wakeup.form.transportAcp'],
+          ['language_server', 'wakeup.form.transportLanguageServer'],
+          ['clientless', 'wakeup.form.transportClientless'],
+        ] as const).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            className={`btn btn-secondary ${mode === value ? 'is-active' : ''}`}
+            aria-pressed={mode === value}
+            disabled={disabled}
+            onClick={() => setMode(value)}
+          >
+            {t(label)}
+          </button>
+        ))}
+      </div>
+      {mode === 'acp' && acpRuntimeStatus !== 'ready' && (
+        <p className="wakeup-hint" role="status">
+          {t(acpRuntimeStatus === 'checking' ? 'common.loading' : 'wakeup.errorUi.acpCliUnavailable')}
+        </p>
+      )}
+    </div>
+  );
 
+  const openTestModal = () => {
+    setTestTransportMode(undefined);
     setTestAccountSearchQuery('');
     setTestTypeFilter([]);
     setTestTagFilter([]);
@@ -2138,6 +2067,8 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
   };
 
   const openHistoryModal = () => {
+    setHistoryClearError(null);
+    refreshHistory();
     setShowHistoryModal(true);
   };
 
@@ -2146,26 +2077,27 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
     if (!task) return;
     const confirmed = await confirmDialog(t('wakeup.dialogs.deleteConfirm', { name: task.name }));
     if (!confirmed) return;
-    setTasks((prev) => prev.filter((item) => item.id !== taskId));
+    void updateRules((current) => ({
+      ...current,
+      tasks: current.tasks.filter((item) => item.id !== taskId),
+    })).catch(reportRulesSaveError);
   };
 
   const handleToggleTask = (taskId: string) => {
-    setTasks((prev) =>
-      prev.map((task) =>
-        task.id === taskId ? { ...task, enabled: !task.enabled } : task
-      )
-    );
+    void updateRules((current) => ({
+      ...current,
+      tasks: current.tasks.map((task) => task.id === taskId ? { ...task, enabled: !task.enabled } : task),
+    })).catch(reportRulesSaveError);
   };
 
   const handleToggleWakeup = async (event?: React.MouseEvent) => {
     event?.preventDefault();
-    if (!wakeupEnabled) {
-      setWakeupEnabled(true);
-      setNotice({ text: t('wakeup.notice.featureOn') });
-      return;
+    try {
+      await updateRules((current) => ({ ...current, enabled: !current.enabled }));
+      setNotice({ text: t(rulesRef.current?.enabled ? 'wakeup.notice.featureOn' : 'wakeup.notice.featureOff') });
+    } catch (error) {
+      reportRulesSaveError(error);
     }
-    setWakeupEnabled(false);
-    setNotice({ text: t('wakeup.notice.featureOff') });
   };
 
   const previewSchedule = useMemo(() => {
@@ -2232,7 +2164,13 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
               {wakeupEnabled ? t('wakeup.statusEnabled') : t('wakeup.statusDisabled')}
             </span>
             <label className="wakeup-switch" onClick={handleToggleWakeup}>
-              <input type="checkbox" checked={wakeupEnabled} readOnly />
+              <input
+                type="checkbox"
+                checked={wakeupEnabled}
+                aria-label={t('wakeup.globalToggle')}
+                aria-describedby="wakeup-network-notice"
+                readOnly
+              />
               <span className="wakeup-slider" />
             </label>
           </div>
@@ -2241,24 +2179,28 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
           <button className="btn btn-primary" onClick={openCreateModal}>
             <Plus size={16} /> {t('wakeup.newTask')}
           </button>
-          <button
-            className="btn btn-secondary"
-            onClick={openTestModal}
-          >
-            {t('wakeup.runTest')}
-          </button>
-          <button className="btn btn-secondary" onClick={openHistoryModal}>
-            {historyRecords.length > 0
-              ? t('wakeup.historyCount', { count: historyRecords.length })
-              : t('wakeup.history')}
-          </button>
-          {accounts.length === 0 && (
-            <button className="btn btn-secondary" onClick={() => onNavigate?.('overview')}>
-              {t('wakeup.gotoAddAccount')}
+          <ResponsiveDisclosure>
+            <button
+              className="btn btn-secondary"
+              onClick={openTestModal}
+            >
+              {t('wakeup.runTest')}
             </button>
-          )}
+            <button className="btn btn-secondary" onClick={openHistoryModal}>
+              {historyRecords.length > 0 && !historyMigrating && !historyReadError
+                ? t('wakeup.historyCount', { count: historyRecords.length })
+                : t('wakeup.history')}
+            </button>
+            {accounts.length === 0 && (
+              <button className="btn btn-secondary" onClick={() => onNavigate?.('overview')}>
+                {t('wakeup.gotoAddAccount')}
+              </button>
+            )}
+          </ResponsiveDisclosure>
         </div>
       </div>
+
+      <p className="wakeup-hint" id="wakeup-network-notice">{t('wakeup.networkNotice')}</p>
 
       {notice && (
         <div className={`action-message${notice.tone ? ` ${notice.tone}` : ''}`}>
@@ -2269,7 +2211,9 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         </div>
       )}
 
-      {tasks.length === 0 ? (
+      {rulesLoading && tasks.length === 0 ? (
+        <p className="wakeup-hint" role="status">{t('common.loading')}</p>
+      ) : tasks.length === 0 ? (
         <div className="empty-state">
           <div className="icon">
             <Power size={40} />
@@ -2282,7 +2226,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
         </div>
       ) : (
         <div className="wakeup-task-grid">
-          {tasks.map((task) => {
+          {buildWakeupTaskQueue(tasks).map(({ task, mode, nextRun }) => {
             const modelLabels = task.schedule.selectedModels.map(
               (id) => modelById.get(id)?.displayName || getReadableModelLabel(id)
             );
@@ -2348,7 +2292,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                   <span>
                     {t('wakeup.taskCard.lastRun', { time: formatDateTime(task.lastRunAt, locale, t) })}
                   </span>
-                  <span>{t('wakeup.taskCard.nextRun', { time: getNextRunLabel(task) })}</span>
+                  <span>{t('wakeup.taskCard.nextRun', { time: getNextRunLabel(task, mode, nextRun) })}</span>
                 </div>
               </div>
             );
@@ -2357,7 +2301,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       )}
 
       {showTestModal && (
-        <div className="modal-overlay" onClick={closeTestModal}>
+        <div className="modal-overlay">
           <div
             className="modal wakeup-modal wakeup-test-modal"
             onClick={(event) => event.stopPropagation()}
@@ -2373,17 +2317,10 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
               </button>
             </div>
             <div className="modal-body">
-              <div className="wakeup-form-group">
-                <label>Antigravity Version</label>
-                <select
-                  className="wakeup-input wakeup-select"
-                  value={officialLsVersionMode}
-                  onChange={(event) => handleOfficialLsVersionModeChange(event.target.value)}
-                >
-                  <option value="gte_1_21_6">&gt;=1.21.6</option>
-                  <option value="lt_1_21_6">&lt;1.21.6</option>
-                </select>
-              </div>
+              {renderWakeupTransport(testTransportMode ?? defaultTransportMode, (mode) => {
+                clearTestModalError();
+                setTestTransportMode(mode);
+              }, testing)}
               <div className="wakeup-form-group">
                 <label>{t('wakeup.test.modelsLabel')}</label>
                 <div className="wakeup-chip-list">
@@ -2483,6 +2420,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                       filteredTestAccounts.map((account) => {
                         const maskedEmail = maskAccountText(account.email);
                         const isSelected = testSelectedAccountSet.has(account.email);
+                        const planBadge = getAntigravityTierBadge(account.quota);
                         return (
                           <label
                             key={account.id}
@@ -2502,6 +2440,11 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                             <span className="verification-account-item-email" title={maskedEmail}>
                               {maskedEmail}
                             </span>
+                            {planBadge && (
+                              <span className={`tier-badge ${planBadge.className}`} title={planBadge.rawTier || planBadge.label}>
+                                {planBadge.label}
+                              </span>
+                            )}
                           </label>
                         );
                       })
@@ -2520,17 +2463,21 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                 />
                 <p className="wakeup-hint">{t('wakeup.form.promptHint', { word: DEFAULT_PROMPT })}</p>
               </div>
-              <div className="wakeup-form-group">
-                <label>{t('wakeup.form.maxTokens')}</label>
-                <input
-                  className="wakeup-input wakeup-input-small"
-                  type="number"
-                  min={0}
-                  value={testMaxOutputTokens}
-                  onChange={(event) => setTestMaxOutputTokens(Number(event.target.value))}
-                />
-                <p className="wakeup-hint">{t('wakeup.form.maxTokensHint')}</p>
-              </div>
+              {testingWithAcp ? (
+                <p className="wakeup-hint">{t('wakeup.form.acpTokenLimit')}</p>
+              ) : (
+                <div className="wakeup-form-group">
+                  <label>{t('wakeup.form.maxTokens')}</label>
+                  <input
+                    className="wakeup-input wakeup-input-small"
+                    type="number"
+                    min={0}
+                    value={testMaxOutputTokens}
+                    onChange={(event) => setTestMaxOutputTokens(Number(event.target.value))}
+                  />
+                  <p className="wakeup-hint">{t('wakeup.form.maxTokensHint')}</p>
+                </div>
+              )}
               <ModalErrorMessage
                 message={testModalError}
                 position="bottom"
@@ -2554,7 +2501,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       )}
 
       {showHistoryModal && (
-        <div className="modal-overlay" onClick={() => setShowHistoryModal(false)}>
+        <div className="modal-overlay">
           <div
             className="modal wakeup-modal wakeup-history-modal"
             onClick={(event) => event.stopPropagation()}
@@ -2570,8 +2517,23 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
               </button>
             </div>
             <div className="modal-body">
+              {historyMigrating && <p className="wakeup-hint" role="status">{t('common.historyRestoring')}</p>}
+              {historyLoading && !historyMigrating && historyRecords.length === 0 && (
+                <p className="wakeup-hint" role="status">{t('common.loading')}</p>
+              )}
+              {historyReadError && (
+                <div role="alert">
+                  <p className="wakeup-hint">{historyReadError === LOCAL_HISTORY_TIMEOUT
+                    ? t('common.dataQueryBusy') : historyReadError}</p>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => refreshHistory(true)}>
+                    {t('common.retry')}
+                  </button>
+                </div>
+              )}
+              {historyClearError && <p className="wakeup-hint" role="alert">{historyClearError}</p>}
               {historyRecords.length === 0 ? (
-                <p className="wakeup-hint">{t('wakeup.historyEmpty')}</p>
+                !historyLoading && !historyMigrating && !historyReadError
+                  && <p className="wakeup-hint">{t('wakeup.historyEmpty')}</p>
               ) : (
                 <ul className="wakeup-history-list">
                   {historyRecords.map((record) => (
@@ -2630,7 +2592,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
       )}
 
       {showModal && (
-        <div className="modal-overlay" onClick={() => setShowModal(false)}>
+        <div className="modal-overlay">
           <div className="modal modal-lg wakeup-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
               <h2>{editingTaskId ? t('wakeup.dialogs.taskTitleEdit') : t('wakeup.dialogs.taskTitleNew')}</h2>
@@ -2643,17 +2605,10 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
               </button>
             </div>
             <div className="modal-body">
-              <div className="wakeup-form-group">
-                <label>Antigravity Version</label>
-                <select
-                  className="wakeup-input wakeup-select"
-                  value={officialLsVersionMode}
-                  onChange={(event) => handleOfficialLsVersionModeChange(event.target.value)}
-                >
-                  <option value="gte_1_21_6">&gt;=1.21.6</option>
-                  <option value="lt_1_21_6">&lt;1.21.6</option>
-                </select>
-              </div>
+              {renderWakeupTransport(formTransportMode ?? defaultTransportMode, (mode) => {
+                clearFormError();
+                setFormTransportMode(mode);
+              }, savingTask)}
               <div className="wakeup-form-group">
                 <label>{t('wakeup.form.taskName')}</label>
                 <input
@@ -2739,6 +2694,17 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                         {model.displayName}
                       </button>
                     ))}
+                  {!modelsLoading && formSelectedModels.filter((id) => !modelById.has(id)).map((id) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="wakeup-chip selected"
+                      aria-pressed="true"
+                      onClick={() => setFormSelectedModels((prev) => prev.filter((value) => value !== id))}
+                    >
+                      {getReadableModelLabel(id)} · {t('wakeup.form.targetNotListed')}
+                    </button>
+                  ))}
                 </div>
               </div>
               <div className="wakeup-form-group">
@@ -2805,7 +2771,7 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                     <span className="verification-account-select-count wakeup-account-select-count">
                       {formSelectedVisibleAccountsCount}/{filteredFormAccountEmails.length}
                       {filteredFormAccountEmails.length !== accountEmails.length
-                        ? ` · ${formSelectedAccounts.length}/${accountEmails.length}`
+                        ? ` · ${formSelectedAccounts.length - unlistedFormAccounts.length}/${accountEmails.length}`
                         : ''}
                     </span>
                   </div>
@@ -2817,7 +2783,9 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                     ) : (
                       filteredFormAccounts.map((account) => {
                         const maskedEmail = maskAccountText(account.email);
-                        const isSelected = formSelectedAccountSet.has(account.email);
+                        const emailKey = wakeupAccountKey(account.email);
+                        const isSelected = formSelectedAccountSet.has(emailKey);
+                        const planBadge = getAntigravityTierBadge(account.quota);
                         return (
                           <label
                             key={account.id}
@@ -2829,7 +2797,9 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                               checked={isSelected}
                               onChange={() =>
                                 setFormSelectedAccounts((prev) =>
-                                  toggleListValue(prev, account.email, { allowEmpty: true }),
+                                  isSelected
+                                    ? prev.filter((email) => wakeupAccountKey(email) !== emailKey)
+                                    : [...prev, account.email],
                                 )
                               }
                             />
@@ -2837,10 +2807,37 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                             <span className="verification-account-item-email" title={maskedEmail}>
                               {maskedEmail}
                             </span>
+                            {planBadge && (
+                              <span className={`tier-badge ${planBadge.className}`} title={planBadge.rawTier || planBadge.label}>
+                                {planBadge.label}
+                              </span>
+                            )}
                           </label>
                         );
                       })
                     )}
+                    {unlistedFormAccounts.map((email) => {
+                      const maskedEmail = maskAccountText(email);
+                      const unknownBadge = getAntigravityTierBadge(undefined);
+                      const labelText = `${maskedEmail} · ${t('wakeup.form.targetNotListed')}`;
+                      return (
+                        <label key={email} className="verification-account-item selected">
+                          <input
+                            type="checkbox"
+                            className="verification-checkbox-input"
+                            checked
+                            onChange={() => setFormSelectedAccounts((prev) => prev.filter((value) => value !== email))}
+                          />
+                          <span className="verification-checkbox-ui" aria-hidden="true" />
+                          <span className="verification-account-item-email" title={labelText}>
+                            {labelText}
+                          </span>
+                          <span className={`tier-badge ${unknownBadge.className}`} title={unknownBadge.label}>
+                            {unknownBadge.label}
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -2857,31 +2854,37 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                 <p className="wakeup-hint">{t('wakeup.form.promptHint', { word: DEFAULT_PROMPT })}</p>
               </div>
 
-              <div className="wakeup-form-group">
-                <label>{t('wakeup.form.maxTokens')}</label>
-                <input
-                  className="wakeup-input wakeup-input-small"
-                  type="number"
-                  min={0}
-                  value={formMaxOutputTokens}
-                  onChange={(event) => setFormMaxOutputTokens(Number(event.target.value))}
-                />
-                <p className="wakeup-hint">{t('wakeup.form.maxTokensHint')}</p>
-              </div>
+              {editingWithAcp ? (
+                <p className="wakeup-hint">{t('wakeup.form.acpTokenLimit')}</p>
+              ) : (
+                <div className="wakeup-form-group">
+                  <label>{t('wakeup.form.maxTokens')}</label>
+                  <input
+                    className="wakeup-input wakeup-input-small"
+                    type="number"
+                    min={0}
+                    value={formMaxOutputTokens}
+                    onChange={(event) => setFormMaxOutputTokens(Number(event.target.value))}
+                  />
+                  <p className="wakeup-hint">{t('wakeup.form.maxTokensHint')}</p>
+                </div>
+              )}
 
               {formTriggerMode === 'scheduled' && (
                 <div className="wakeup-mode-panel">
                   <div className="wakeup-form-group">
                     <label>{t('wakeup.form.repeatMode')}</label>
-                    <select
-                      className="wakeup-input wakeup-select"
+                    <SingleSelectDropdown
+                      className="wakeup-select-dropdown"
                       value={formRepeatMode}
-                      onChange={(event) => setFormRepeatMode(event.target.value as RepeatMode)}
-                    >
-                      <option value="daily">{t('wakeup.form.repeatDaily')}</option>
-                      <option value="weekly">{t('wakeup.form.repeatWeekly')}</option>
-                      <option value="interval">{t('wakeup.form.repeatInterval')}</option>
-                    </select>
+                      options={[
+                        { value: 'daily', label: t('wakeup.form.repeatDaily') },
+                        { value: 'weekly', label: t('wakeup.form.repeatWeekly') },
+                        { value: 'interval', label: t('wakeup.form.repeatInterval') },
+                      ]}
+                      ariaLabel={t('wakeup.form.repeatMode')}
+                      onChange={(value) => setFormRepeatMode(value as RepeatMode)}
+                    />
                   </div>
 
                   {formRepeatMode === 'daily' && (
@@ -3109,6 +3112,43 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                 <div className="wakeup-mode-panel">
                   <div className="wakeup-form-group">
                     <div className="wakeup-form-row">
+                      <label htmlFor="wakeup-weekly-reset-only">{t('wakeup.form.weeklyQuotaResetOnly')}</label>
+                      <label className="wakeup-switch">
+                        <input
+                          id="wakeup-weekly-reset-only"
+                          type="checkbox"
+                          checked={formWeeklyResetOnly}
+                          onChange={(event) => setFormWeeklyResetOnly(event.target.checked)}
+                        />
+                        <span className="wakeup-slider" />
+                      </label>
+                    </div>
+                    <p className="wakeup-hint">{t('wakeup.form.weeklyQuotaResetHint')}</p>
+                  </div>
+                  {!formWeeklyResetOnly && (
+                    <div className="wakeup-form-group">
+                      <label htmlFor="wakeup-quota-reset-cooldown">{t('wakeup.form.quotaResetCooldownLabel')}</label>
+                      <div className="wakeup-inline-row">
+                        <input
+                          id="wakeup-quota-reset-cooldown"
+                          className="wakeup-input wakeup-input-small"
+                          type="number"
+                          min={DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES}
+                          max={MAX_QUOTA_RESET_COOLDOWN_MINUTES}
+                          step={1}
+                          value={formQuotaResetCooldownMinutes}
+                          onChange={(event) => setFormQuotaResetCooldownMinutes(event.target.value)}
+                          aria-describedby="wakeup-quota-reset-cooldown-hint"
+                        />
+                        <span>{t('settings.general.minutes')}</span>
+                      </div>
+                      <p id="wakeup-quota-reset-cooldown-hint" className="wakeup-hint">
+                        {t('wakeup.form.quotaResetCooldownHint', { min: DEFAULT_QUOTA_RESET_COOLDOWN_MINUTES })}
+                      </p>
+                    </div>
+                  )}
+                  <div className="wakeup-form-group">
+                    <div className="wakeup-form-row">
                       <label>{t('wakeup.form.timeWindowEnabled')}</label>
                       <label className="wakeup-switch">
                         <input
@@ -3240,19 +3280,53 @@ export function WakeupTasksPage({ onNavigate }: WakeupPageProps) {
                 </div>
               )}
 
+              <div className="wakeup-form-group">
+                <label>{t('wakeup.form.executionMode', '执行模式')}</label>
+                <SingleSelectDropdown
+                  className="wakeup-select-dropdown"
+                  value={formExecutionMode}
+                  options={[
+                    { value: 'auto', label: t('wakeup.form.executionModeAuto', '直接执行') },
+                    { value: 'confirm', label: t('wakeup.form.executionModeConfirm', '需要确认') },
+                  ]}
+                  ariaLabel={t('wakeup.form.executionMode', '执行模式')}
+                  onChange={(value) => setFormExecutionMode(value as 'auto' | 'confirm')}
+                />
+              </div>
+
+              {formExecutionMode === 'confirm' && (
+                <div className="wakeup-form-group">
+                  <label>{t('wakeup.form.confirmTimeout', '确认超时（分钟）')}</label>
+                  <div className="wakeup-input-with-unit">
+                    <input
+                      className="wakeup-input"
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={formConfirmTimeoutMinutes}
+                      onChange={(event) => {
+                        const value = Math.min(60, Math.max(1, Number(event.target.value)));
+                        setFormConfirmTimeoutMinutes(value);
+                      }}
+                    />
+                    <span>{t('settings.general.minutes')}</span>
+                  </div>
+                </div>
+              )}
+
               <ModalErrorMessage
                 message={formError}
                 position="bottom"
                 scrollKey={formErrorScrollKey}
               />
-              <div className="modal-actions">
-                <button className="btn btn-secondary" onClick={() => setShowModal(false)}>
-                  {t('common.cancel')}
-                </button>
-                <button className="btn btn-primary" onClick={handleSaveTask}>
-                  {t('wakeup.form.saveTask')}
-                </button>
-              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-secondary" onClick={() => setShowModal(false)}>
+                {t('common.cancel')}
+              </button>
+              <button className="btn btn-primary" onClick={handleSaveTask} disabled={savingTask}>
+                {savingTask ? t('common.saving') : t('wakeup.form.saveTask')}
+              </button>
             </div>
           </div>
         </div>

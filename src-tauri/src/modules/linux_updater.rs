@@ -1,4 +1,58 @@
+#[cfg(target_os = "linux")]
+use serde::Deserialize;
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Deserialize)]
+struct LatestManifest {
+    version: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    platforms: HashMap<String, LatestPlatform>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct LatestPlatform {
+    signature: String,
+    url: String,
+}
+
+#[cfg(target_os = "linux")]
+impl LatestManifest {
+    fn resolve_platform(&self, target: &str) -> Result<LatestPlatform, String> {
+        match (&self.url, &self.signature) {
+            (Some(url), Some(signature)) => Ok(LatestPlatform {
+                url: url.clone(),
+                signature: signature.clone(),
+            }),
+            (None, None) => self
+                .platforms
+                .get(target)
+                .cloned()
+                .ok_or_else(|| format!("No package found for updater target {}", target)),
+            _ => Err("Updater manifest contains incomplete dynamic platform data".to_string()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn expand_updater_endpoint(endpoint: &str, target: &str, current_version: &str) -> String {
+    endpoint
+        .replace("%7B%7Btarget%7D%7D", target)
+        .replace("%7b%7btarget%7d%7d", target)
+        .replace("{{target}}", target)
+        .replace("%7B%7Bcurrent_version%7D%7D", current_version)
+        .replace("%7b%7bcurrent_version%7d%7d", current_version)
+        .replace("{{current_version}}", current_version)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -7,12 +61,62 @@ pub struct UpdateRuntimeInfo {
     pub linux_install_kind: String,
     pub linux_managed_install_supported: bool,
     pub updater_target: Option<String>,
+    pub macos_translocated: bool,
+}
+
+/// Gatekeeper App Translocation runs quarantined apps from a read-only mount whose path
+/// contains an `AppTranslocation` directory, so in-place updates cannot be installed there.
+#[cfg(target_os = "macos")]
+fn is_translocated_path(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
+}
+
+#[cfg(target_os = "windows")]
+fn is_current_exe_dir_writable() -> bool {
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(parent) = current_exe.parent() {
+            let temp_file = parent.join(format!(
+                ".tauri-updater-write-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            if std::fs::write(&temp_file, b"").is_ok() {
+                return std::fs::remove_file(temp_file).is_ok();
+            }
+        }
+    }
+    false
+}
+
+/// Map Windows arch and install state to an updater target key.
+///
+/// The bundle metadata is authoritative when available. Older or unbundled executables can lack
+/// that metadata, so a writable executable directory is used as a fallback signal for a per-user
+/// NSIS installation. Protected directories keep the conservative MSI fallback.
+#[cfg(target_os = "windows")]
+fn windows_updater_target_for_bundle(
+    arch: &str,
+    bundle: Option<&str>,
+    current_exe_dir_writable: bool,
+) -> String {
+    let arch = match arch {
+        "x86_64" | "aarch64" => arch,
+        _ => "x86_64",
+    };
+    let suffix = match bundle {
+        Some("nsis") => "nsis",
+        Some("msi") => "msi",
+        _ if current_exe_dir_writable => "nsis",
+        _ => "msi",
+    };
+    format!("windows-{}-{}", arch, suffix)
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::UpdateRuntimeInfo;
-    use crate::modules::{logger, update_checker};
+    use super::{expand_updater_endpoint, LatestManifest, UpdateRuntimeInfo};
+    use crate::modules::logger;
     use base64::Engine;
     use futures_util::StreamExt;
     use minisign_verify::{PublicKey, Signature};
@@ -25,8 +129,6 @@ mod imp {
     use url::Url;
 
     const UPDATE_PROGRESS_EVENT: &str = "update://linux-progress";
-    const ZH_SECTION_HEADER: &str = "## 更新日志（中文）";
-    const EN_SECTION_HEADER: &str = "## Changelog (English)";
     const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,20 +164,6 @@ mod imp {
         endpoints: Vec<String>,
     }
 
-    #[derive(Debug, Clone, Deserialize)]
-    struct LatestManifest {
-        version: String,
-        #[serde(default)]
-        notes: String,
-        platforms: std::collections::HashMap<String, LatestPlatform>,
-    }
-
-    #[derive(Debug, Clone, Deserialize)]
-    struct LatestPlatform {
-        signature: String,
-        url: String,
-    }
-
     pub fn get_update_runtime_info() -> UpdateRuntimeInfo {
         let install_kind = detect_linux_install_kind();
         UpdateRuntimeInfo {
@@ -85,7 +173,8 @@ mod imp {
                 install_kind,
                 LinuxInstallKind::Deb | LinuxInstallKind::Rpm
             ),
-            updater_target: None,
+            updater_target: current_platform_key(install_kind).ok(),
+            macos_translocated: false,
         }
     }
 
@@ -101,13 +190,10 @@ mod imp {
             ));
         }
 
+        let platform_key = current_platform_key(install_kind)?;
         let updater_config = load_updater_plugin_config(&app)?;
-        let endpoint = updater_config
-            .endpoints
-            .first()
-            .cloned()
-            .ok_or_else(|| "Updater endpoint is not configured".to_string())?;
-        let manifest = fetch_latest_manifest(&endpoint).await?;
+        let manifest =
+            fetch_latest_manifest_from_endpoints(&updater_config.endpoints, &platform_key).await?;
         let manifest_version = manifest.version.trim().to_string();
         if manifest_version.is_empty() {
             return Err("latest.json returned an empty version".to_string());
@@ -133,18 +219,7 @@ mod imp {
             ));
         }
 
-        let platform_key = current_platform_key(install_kind)?;
-        let platform = manifest
-            .platforms
-            .get(&platform_key)
-            .ok_or_else(|| format!("No package found for updater target {}", platform_key))?;
-
-        let (release_notes, release_notes_zh) = split_release_notes(&manifest.notes);
-        update_checker::save_pending_update_notes(
-            manifest_version.clone(),
-            release_notes,
-            release_notes_zh,
-        )?;
+        let platform = manifest.resolve_platform(&platform_key)?;
 
         emit_progress(&app, &manifest_version, "download_started", Some(0));
         logger::log_info(&format!(
@@ -204,18 +279,41 @@ mod imp {
             .map_err(|error| format!("Failed to parse updater plugin config: {}", error))
     }
 
+    async fn fetch_latest_manifest_from_endpoints(
+        endpoints: &[String],
+        target: &str,
+    ) -> Result<LatestManifest, String> {
+        if endpoints.is_empty() {
+            return Err("Updater endpoint is not configured".to_string());
+        }
+
+        let mut errors = Vec::new();
+        for endpoint in endpoints {
+            let resolved = expand_updater_endpoint(endpoint, target, CURRENT_VERSION);
+            match fetch_latest_manifest(&resolved).await {
+                Ok(manifest) => return Ok(manifest),
+                Err(error) => errors.push(format!("{}: {}", resolved, error)),
+            }
+        }
+
+        Err(format!(
+            "Failed to fetch latest manifest from configured endpoints: {}",
+            errors.join(" | ")
+        ))
+    }
+
     async fn fetch_latest_manifest(endpoint: &str) -> Result<LatestManifest, String> {
         let response = reqwest::get(endpoint)
             .await
-            .map_err(|error| format!("Failed to fetch latest manifest: {}", error))?;
+            .map_err(|error| error.to_string())?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("Failed to fetch latest manifest: HTTP {}", status));
+            return Err(format!("HTTP {}", status));
         }
         response
             .json::<LatestManifest>()
             .await
-            .map_err(|error| format!("Failed to parse latest manifest: {}", error))
+            .map_err(|error| format!("invalid manifest: {}", error))
     }
 
     async fn download_update_package(
@@ -318,36 +416,6 @@ mod imp {
         std::str::from_utf8(&decoded)
             .map(|text| text.to_string())
             .map_err(|error| format!("Decoded updater value is not UTF-8: {}", error))
-    }
-
-    fn split_release_notes(notes: &str) -> (String, String) {
-        let normalized = notes.replace("\r\n", "\n").trim().to_string();
-        if normalized.is_empty() {
-            return (String::new(), String::new());
-        }
-
-        let zh_index = normalized.find(ZH_SECTION_HEADER);
-        let en_index = normalized.find(EN_SECTION_HEADER);
-
-        match (zh_index, en_index) {
-            (Some(zh_pos), Some(en_pos)) if zh_pos < en_pos => (
-                normalized[en_pos + EN_SECTION_HEADER.len()..]
-                    .trim()
-                    .to_string(),
-                normalized[zh_pos + ZH_SECTION_HEADER.len()..en_pos]
-                    .trim()
-                    .to_string(),
-            ),
-            (Some(zh_pos), Some(en_pos)) => (
-                normalized[en_pos + EN_SECTION_HEADER.len()..zh_pos]
-                    .trim()
-                    .to_string(),
-                normalized[zh_pos + ZH_SECTION_HEADER.len()..]
-                    .trim()
-                    .to_string(),
-            ),
-            _ => (normalized.clone(), normalized),
-        }
     }
 
     fn current_platform_key(kind: LinuxInstallKind) -> Result<String, String> {
@@ -578,28 +646,65 @@ mod imp {
     use tauri::AppHandle;
 
     #[cfg(target_os = "windows")]
-    fn windows_updater_target() -> Option<String> {
+    fn desktop_updater_target() -> Option<String> {
         use tauri::utils::config::BundleType;
         use tauri::utils::platform::bundle_type;
 
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "x86_64",
-            "aarch64" => "aarch64",
-            _ => "x86_64",
+        let arch = std::env::consts::ARCH;
+        let bundle = match bundle_type() {
+            Some(BundleType::Nsis) => Some("nsis"),
+            Some(BundleType::Msi) => Some("msi"),
+            _ => None,
         };
-        let base = format!("windows-{}", arch);
-        let installer_suffix = match bundle_type() {
-            Some(BundleType::Nsis) => "nsis",
-            Some(BundleType::Msi) => "msi",
-            _ => "nsis",
-        };
+        let current_exe_dir_writable = bundle
+            .is_none()
+            .then(super::is_current_exe_dir_writable)
+            .unwrap_or(false);
+        let target =
+            super::windows_updater_target_for_bundle(arch, bundle, current_exe_dir_writable);
 
-        Some(format!("{}-{}", base, installer_suffix))
+        tracing::info!(
+            "[Updater] Windows updater target resolved: arch={}, bundle={}, exe_dir_writable={}, target={}",
+            arch,
+            bundle.unwrap_or("unknown"),
+            if bundle.is_some() {
+                "not_checked"
+            } else if current_exe_dir_writable {
+                "true"
+            } else {
+                "false"
+            },
+            target
+        );
+
+        Some(target)
     }
 
-    #[cfg(not(target_os = "windows"))]
-    fn windows_updater_target() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    fn desktop_updater_target() -> Option<String> {
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "aarch64",
+            "x86_64" => "x86_64",
+            _ => return None,
+        };
+        Some(format!("darwin-{}-app", arch))
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    fn desktop_updater_target() -> Option<String> {
         None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_translocated() -> bool {
+        std::env::current_exe()
+            .map(|current_exe| super::is_translocated_path(&current_exe))
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn macos_translocated() -> bool {
+        false
     }
 
     pub fn get_update_runtime_info() -> UpdateRuntimeInfo {
@@ -615,7 +720,8 @@ mod imp {
             platform: platform.to_string(),
             linux_install_kind: "unknown".to_string(),
             linux_managed_install_supported: false,
-            updater_target: windows_updater_target(),
+            updater_target: desktop_updater_target(),
+            macos_translocated: macos_translocated(),
         }
     }
 

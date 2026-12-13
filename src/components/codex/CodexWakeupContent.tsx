@@ -1,3 +1,6 @@
+import { ResponsiveDisclosure } from '../ResponsiveDisclosure';
+import { containsWithScrollbar } from '../../utils/scrollbarContainment';
+import { LOCAL_HISTORY_TIMEOUT, useLocalHistory } from '../../hooks/useLocalHistory';
 import {
   type Dispatch,
   type SetStateAction,
@@ -8,13 +11,18 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useDurableUiSetting } from '../../hooks/useDurableUiSetting';
+import { previewDurableUiSetting } from '../../utils/durableUiSettings';
 import { useTranslation } from 'react-i18next';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { invoke } from '@tauri-apps/api/core';
 import { confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
 import {
   Check,
+  ArrowDown,
+  ArrowDownWideNarrow,
+  ArrowUp,
   ChevronDown,
+  ChevronLeft,
   CircleAlert,
   Copy,
   Eye,
@@ -24,16 +32,25 @@ import {
   Power,
   RefreshCw,
   Search,
-  Settings,
   Trash2,
   X,
 } from 'lucide-react';
+import { useEscCloseTopmost } from '../../hooks/useEscClose';
+import { codexBackgroundError } from '../../utils/codexBackgroundError';
+import { DEFAULT_WAKEUP_MODEL } from '../../utils/codexTestModel';
 import {
   CodexAccount,
+  getCodexEffectiveQuotaPercentages,
   getCodexAuthMetadata,
+  getCodexPlanFilterKey,
   isCodexApiKeyAccount,
   isCodexTeamLikePlan,
 } from '../../types/codex';
+import {
+  buildCodexPlanFilterOptions,
+  createCodexPlanFilterCounts,
+  incrementCodexPlanFilterCount,
+} from '../../utils/codexAccountOverview';
 import { buildCodexAccountPresentation } from '../../presentation/platformAccountPresentation';
 import {
   CodexWakeupBatchResult,
@@ -46,37 +63,37 @@ import {
   CodexWakeupTask,
 } from '../../types/codexWakeup';
 import { useCodexWakeupStore } from '../../stores/useCodexWakeupStore';
-import { fromRawWakeupProgressPayload } from '../../services/codexWakeupService';
+import { fromRawWakeupProgressPayload, loadCodexWakeupHistory, loadCodexWakeupPoolAccounts } from '../../services/codexWakeupService';
 import { AccountTagFilterDropdown } from '../AccountTagFilterDropdown';
 import { ModalErrorMessage, useModalErrorState } from '../ModalErrorMessage';
 import {
   MultiSelectFilterDropdown,
   type MultiSelectFilterOption,
 } from '../MultiSelectFilterDropdown';
+import { PaginationControls } from '../PaginationControls';
+import {
+  buildPaginationPageSizeStorageKey,
+  usePagination,
+} from '../../hooks/usePagination';
+import { SingleSelectFilterDropdown } from '../SingleSelectFilterDropdown';
 import {
   isPrivacyModeEnabledByDefault,
   maskSensitiveValue,
   PRIVACY_MODE_CHANGED_EVENT,
 } from '../../utils/privacy';
+import { useWakeupModalFocus } from './useWakeupModalFocus';
+import { useWakeupTaskValidation } from './useWakeupTaskValidation';
+import { getCodexWakeupTaskResult } from './codexWakeupTaskResult';
+import { isReducedMotionEnabled } from '../../utils/reducedMotion';
 
-interface CodexWakeupGeneralConfig {
-  language?: string;
-  theme?: string;
-  auto_refresh_minutes: number;
-  codex_auto_refresh_minutes?: number;
-  close_behavior?: string;
-  opencode_app_path?: string;
-  antigravity_app_path?: string;
-  codex_app_path?: string;
-  vscode_app_path?: string;
-  opencode_sync_on_switch?: boolean;
-  codex_launch_on_switch?: boolean;
-}
+const WAKEUP_ACCOUNT_PAGE_SIZE_OPTIONS = [50, 100, 200] as const;
 
 interface CodexWakeupContentProps {
   accounts: CodexAccount[];
   onRefreshAccounts: () => Promise<void>;
   openPresetManagerSignal?: number;
+  openTestRequest?: CodexWakeupTestOpenRequest | null;
+  modalOnly?: boolean;
 }
 
 interface TaskDraft {
@@ -85,6 +102,7 @@ interface TaskDraft {
   name: string;
   enabled: boolean;
   accountIds: string[];
+  useApiServicePool: boolean;
   prompt: string;
   modelPresetId: string;
   model: string;
@@ -96,8 +114,11 @@ interface TaskDraft {
   weeklyTime: string;
   intervalHours: string;
   quotaResetWindow: CodexWakeupQuotaResetWindow;
+  quotaResetDelayMinutes: string;
   startupDelayMode: 'immediate' | 'delayed';
   startupDelayMinutes: string;
+  executionMode: 'auto' | 'confirm';
+  confirmTimeoutMinutes: number;
 }
 
 interface PresetDraft {
@@ -112,6 +133,18 @@ interface AccountPickerFilters {
   query: string;
   planTypes: string[];
   tags: string[];
+}
+
+type WakeupAccountSortBy = 'default' | 'hourly' | 'weekly' | 'created_at' | 'email';
+type WakeupAccountSortDirection = 'asc' | 'desc';
+
+export interface CodexWakeupTestOpenRequest {
+  signal: number;
+  accountIds?: string[];
+  variant?: 'standard' | 'fullQuota';
+  defaultSortBy?: WakeupAccountSortBy;
+  defaultSortDirection?: WakeupAccountSortDirection;
+  notice?: string;
 }
 
 interface WakeupSingleSelectOption {
@@ -203,10 +236,9 @@ const WEEKDAY_OPTIONS = [
 
 const DEFAULT_PROMPT = 'hi';
 const QUICK_TIME_OPTIONS = ['07:00', '08:00', '09:00', '10:00', '14:00', '18:00', '22:00'];
-const REASONING_EFFORT_OPTIONS: CodexWakeupReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
-const DEFAULT_WAKEUP_MODEL = 'gpt-5.3-codex';
+const REASONING_EFFORT_OPTIONS: CodexWakeupReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+// 所有唤醒默认落在 GPT-5.6 Luna；5.5 之前的模型不再作为唤醒目标。
 const DEFAULT_WAKEUP_REASONING_EFFORT: CodexWakeupReasoningEffort = 'medium';
-const QUOTA_RESET_MIN_REFRESH_MINUTES = 2;
 const MAX_STARTUP_DELAY_MINUTES = 1440;
 const CODEX_WAKEUP_MODEL_SELECTION_STORAGE_KEY = 'agtools.codex.wakeup.model_selection';
 const buildWakeupTestScopeId = () =>
@@ -220,6 +252,56 @@ function createEmptyAccountPickerFilters(): AccountPickerFilters {
     planTypes: [],
     tags: [],
   };
+}
+
+function getWakeupQuotaSortValue(account: CodexAccount, sortBy: 'hourly' | 'weekly'): number | null {
+  const quota = getCodexEffectiveQuotaPercentages(account.quota);
+  const value = sortBy === 'hourly' ? quota.hourly : quota.weekly;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function compareNullableNumber(
+  left: number | null,
+  right: number | null,
+  direction: WakeupAccountSortDirection,
+): number {
+  if (left == null && right == null) return 0;
+  if (left == null) return 1;
+  if (right == null) return -1;
+  return direction === 'desc' ? right - left : left - right;
+}
+
+function compareWakeupAccountsBySort(
+  left: CodexAccount,
+  right: CodexAccount,
+  sortBy: WakeupAccountSortBy,
+  direction: WakeupAccountSortDirection,
+  orderIndex: Map<string, number>,
+): number {
+  if (sortBy === 'hourly' || sortBy === 'weekly') {
+    const diff = compareNullableNumber(
+      getWakeupQuotaSortValue(left, sortBy),
+      getWakeupQuotaSortValue(right, sortBy),
+      direction,
+    );
+    if (diff !== 0) return diff;
+  } else if (sortBy === 'created_at') {
+    const diff =
+      direction === 'desc'
+        ? right.created_at - left.created_at
+        : left.created_at - right.created_at;
+    if (diff !== 0) return diff;
+  } else if (sortBy === 'email') {
+    const leftEmail = (left.email || left.id).toLowerCase();
+    const rightEmail = (right.email || right.id).toLowerCase();
+    const diff = leftEmail.localeCompare(rightEmail);
+    if (diff !== 0) return direction === 'desc' ? -diff : diff;
+  }
+
+  return (
+    (orderIndex.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
+    (orderIndex.get(right.id) ?? Number.MAX_SAFE_INTEGER)
+  );
 }
 
 function createRuntimeConfigDraft(status?: CodexWakeupBatchResult['runtime'] | null): RuntimeConfigDraft {
@@ -237,16 +319,6 @@ function toggleStringSelection(values: string[], target: string) {
 
 function normalizeWakeupTag(value: string) {
   return value.trim().toLowerCase();
-}
-
-function resolveWakeupPlanBucket(planClass?: string) {
-  const upper = (planClass || '').trim().toUpperCase();
-  if (!upper || upper === 'FREE') return 'FREE';
-  if (upper.includes('ENTERPRISE')) return 'ENTERPRISE';
-  if (upper.includes('TEAM') || upper.includes('BUSINESS') || upper.includes('EDU')) return 'TEAM';
-  if (upper.includes('PLUS')) return 'PLUS';
-  if (upper.includes('PRO')) return 'PRO';
-  return 'OTHER';
 }
 
 function resolveWakeupQuotaBadges(
@@ -281,6 +353,7 @@ function createEmptyTaskDraft(defaultPreset?: CodexWakeupModelPreset | null): Ta
     name: '',
     enabled: true,
     accountIds: [],
+    useApiServicePool: false,
     prompt: '',
     modelPresetId: defaultPreset?.id ?? '',
     model: defaultPreset?.model ?? '',
@@ -292,8 +365,11 @@ function createEmptyTaskDraft(defaultPreset?: CodexWakeupModelPreset | null): Ta
     weeklyTime: '10:00',
     intervalHours: '6',
     quotaResetWindow: 'either',
+    quotaResetDelayMinutes: '0',
     startupDelayMode: 'immediate',
     startupDelayMinutes: '1',
+    executionMode: 'auto',
+    confirmTimeoutMinutes: 5,
   };
 }
 
@@ -308,7 +384,7 @@ function createEmptyPresetDraft(): PresetDraft {
   return {
     name: '',
     model: '',
-    allowedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    allowedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     defaultReasoningEffort: 'medium',
   };
 }
@@ -333,7 +409,32 @@ function resolveTaskPreset(task: CodexWakeupTask, presets: CodexWakeupModelPrese
   );
 }
 
-function buildTaskDraft(task: CodexWakeupTask, presets: CodexWakeupModelPreset[]): TaskDraft {
+function filterExistingWakeupAccountIds(
+  accountIds: string[] | undefined,
+  existingAccountIds: Set<string> | Iterable<string>,
+): string[] {
+  const existing =
+    existingAccountIds instanceof Set
+      ? existingAccountIds
+      : new Set(Array.from(existingAccountIds));
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const rawId of accountIds ?? []) {
+    const accountId = rawId.trim();
+    if (!accountId || !existing.has(accountId) || seen.has(accountId)) {
+      continue;
+    }
+    seen.add(accountId);
+    result.push(accountId);
+  }
+  return result;
+}
+
+function buildTaskDraft(
+  task: CodexWakeupTask,
+  presets: CodexWakeupModelPreset[],
+  existingAccountIds?: Set<string> | Iterable<string>,
+): TaskDraft {
   const matchedPreset = resolveTaskPreset(task, presets);
   const startupDelayMinutes = normalizeStartupDelayMinutes(task.schedule.startup_delay_minutes);
   return {
@@ -341,7 +442,10 @@ function buildTaskDraft(task: CodexWakeupTask, presets: CodexWakeupModelPreset[]
     createdAt: task.created_at,
     name: task.name,
     enabled: task.enabled,
-    accountIds: task.account_ids,
+    useApiServicePool: task.use_api_service_pool ?? false,
+    accountIds: existingAccountIds
+      ? filterExistingWakeupAccountIds(task.account_ids, existingAccountIds)
+      : [...task.account_ids],
     prompt: task.prompt ?? '',
     modelPresetId: matchedPreset?.id ?? '',
     model: task.model ?? matchedPreset?.model ?? '',
@@ -354,8 +458,11 @@ function buildTaskDraft(task: CodexWakeupTask, presets: CodexWakeupModelPreset[]
     weeklyTime: task.schedule.weekly_time ?? '10:00',
     intervalHours: String(task.schedule.interval_hours ?? 6),
     quotaResetWindow: task.schedule.quota_reset_window ?? 'either',
+    quotaResetDelayMinutes: String(task.schedule.quota_reset_delay_minutes ?? 0),
     startupDelayMode: startupDelayMinutes > 0 ? 'delayed' : 'immediate',
     startupDelayMinutes: String(startupDelayMinutes > 0 ? startupDelayMinutes : 1),
+    executionMode: task.execution_mode ?? 'auto',
+    confirmTimeoutMinutes: task.confirm_timeout_minutes ?? 5,
   };
 }
 
@@ -387,33 +494,6 @@ function reasoningEffortLabel(
 ) {
   if (!value) return '—';
   return t(`codex.wakeup.reasoningEfforts.${value}`);
-}
-
-function formatTaskLastResult(
-  task: CodexWakeupTask,
-  t: ReturnType<typeof useTranslation>['t'],
-) {
-  const successCount = task.last_success_count ?? 0;
-  const failureCount = task.last_failure_count ?? 0;
-  if (successCount > 0 || failureCount > 0) {
-    if (failureCount === 0) {
-      return t('codex.wakeup.lastStatusSuccessSummary', { count: successCount });
-    }
-    if (successCount === 0) {
-      return t('codex.wakeup.lastStatusFailedSummary', { count: failureCount });
-    }
-    return t('codex.wakeup.lastStatusMixedSummary', {
-      success: successCount,
-      failed: failureCount,
-    });
-  }
-  if (task.last_status === 'success') {
-    return t('common.success');
-  }
-  if (task.last_status === 'error') {
-    return t('codex.wakeup.historyFailed');
-  }
-  return task.last_message || t('codex.wakeup.lastStatusIdle');
 }
 
 function executionStatusFromRecord(record: CodexWakeupHistoryItem): ExecutionRecordStatus {
@@ -450,9 +530,11 @@ function scheduleSummary(task: CodexWakeupTask, t: ReturnType<typeof useTranslat
     });
   }
   if (schedule.kind === 'quota_reset') {
-    return t('codex.wakeup.scheduleQuotaResetSummary', {
+    const summary = t('codex.wakeup.scheduleQuotaResetSummary', {
       window: quotaResetWindowLabel(schedule.quota_reset_window, t),
     });
+    const delay = schedule.quota_reset_delay_minutes;
+    return delay ? `${summary} +${delay} ${t('settings.general.minutes')}` : summary;
   }
   return t('codex.wakeup.scheduleIntervalSummary', {
     hours: schedule.interval_hours ?? 6,
@@ -540,22 +622,8 @@ function buildWakeupModelSelectionFromPreset(
   };
 }
 
-function isWakeupModelSelectionEqual(
-  left: WakeupModelSelectionMemory | null,
-  right: WakeupModelSelectionMemory,
-) {
-  if (!left) return false;
-  return (
-    left.modelPresetId === right.modelPresetId &&
-    left.model === right.model &&
-    left.modelDisplayName === right.modelDisplayName &&
-    left.modelReasoningEffort === right.modelReasoningEffort
-  );
-}
-
-function readWakeupModelSelectionMemory(): WakeupModelSelectionMemory | null {
+function readWakeupModelSelectionMemory(raw: string | null): WakeupModelSelectionMemory | null {
   try {
-    const raw = localStorage.getItem(CODEX_WAKEUP_MODEL_SELECTION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<WakeupModelSelectionMemory> | null;
     if (!parsed || typeof parsed !== 'object') return null;
@@ -579,14 +647,6 @@ function readWakeupModelSelectionMemory(): WakeupModelSelectionMemory | null {
     };
   } catch {
     return null;
-  }
-}
-
-function persistWakeupModelSelectionMemory(selection: WakeupModelSelectionMemory): void {
-  try {
-    localStorage.setItem(CODEX_WAKEUP_MODEL_SELECTION_STORAGE_KEY, JSON.stringify(selection));
-  } catch {
-    // ignore storage write failures
   }
 }
 
@@ -627,17 +687,24 @@ function WakeupSingleSelectDropdown({
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
-      if (rootRef.current?.contains(target)) return;
-      if (panelRef.current?.contains(target)) return;
+      if (containsWithScrollbar(rootRef.current, target)) return;
+      if (containsWithScrollbar(panelRef.current, target)) return;
       setOpen(false);
     };
     document.addEventListener('mousedown', handlePointerDown);
+    const handleScroll = () => {
+      if (isReducedMotionEnabled()) {
+        setOpen(false);
+        return;
+      }
+      updatePanelPosition();
+    };
     window.addEventListener('resize', updatePanelPosition);
-    window.addEventListener('scroll', updatePanelPosition, true);
+    window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('resize', updatePanelPosition);
-      window.removeEventListener('scroll', updatePanelPosition, true);
+      window.removeEventListener('scroll', handleScroll, true);
     };
   }, [disabled, open]);
 
@@ -816,12 +883,13 @@ export function CodexWakeupContent({
   accounts,
   onRefreshAccounts,
   openPresetManagerSignal = 0,
+  openTestRequest = null,
+  modalOnly = false,
 }: CodexWakeupContentProps) {
   const { t } = useTranslation();
   const {
     runtime,
     state,
-    history,
     loading,
     saving,
     runningTaskId,
@@ -836,10 +904,23 @@ export function CodexWakeupContent({
     releaseTestScope,
     clearHistory,
   } = useCodexWakeupStore();
+  const {
+    records: history, loading: historyLoading, error: historyReadError,
+    migrationPending: historyMigrating, refresh: refreshHistory, cleared: clearVisibleHistory,
+  } = useLocalHistory(loadCodexWakeupHistory);
+  const [historyClearError, setHistoryClearError] = useState<string | null>(null);
 
   const oauthAccounts = useMemo(
     () => accounts.filter((account) => !isCodexApiKeyAccount(account)),
     [accounts],
+  );
+  const oauthAccountIdSet = useMemo(
+    () => new Set(oauthAccounts.map((account) => account.id)),
+    [oauthAccounts],
+  );
+  const resolveTaskAccountIds = useCallback(
+    (task: CodexWakeupTask) => filterExistingWakeupAccountIds(task.account_ids, oauthAccountIdSet),
+    [oauthAccountIdSet],
   );
   const modelPresetMap = useMemo(
     () => new Map(state.model_presets.map((preset) => [preset.id, preset])),
@@ -857,6 +938,10 @@ export function CodexWakeupContent({
     () => new Map(accounts.map((account) => [account.id, account])),
     [accounts],
   );
+  const wakeupAccountOrderIndex = useMemo(
+    () => new Map(oauthAccounts.map((account, index) => [account.id, index])),
+    [oauthAccounts],
+  );
   const wakeupAccountMetaMap = useMemo(() => {
     const map = new Map<
       string,
@@ -865,7 +950,7 @@ export function CodexWakeupContent({
         contextText: string;
         planLabel: string;
         planClass: string;
-        planBucket: string;
+        planKey: string;
         quotaBadges: WakeupQuotaBadge[];
       }
     >();
@@ -876,7 +961,7 @@ export function CodexWakeupContent({
         contextText: resolveAccountContextText(account, t),
         planLabel: presentation.planLabel,
         planClass: presentation.planClass || 'unknown',
-        planBucket: resolveWakeupPlanBucket(presentation.planClass),
+        planKey: getCodexPlanFilterKey(account),
         quotaBadges: resolveWakeupQuotaBadges(presentation),
       });
     });
@@ -893,38 +978,25 @@ export function CodexWakeupContent({
     return Array.from(uniqueTags).sort((left, right) => left.localeCompare(right));
   }, [oauthAccounts]);
   const wakeupTierCounts = useMemo(() => {
-    const counts = {
-      all: oauthAccounts.length,
-      FREE: 0,
-      PLUS: 0,
-      PRO: 0,
-      TEAM: 0,
-      ENTERPRISE: 0,
-      OTHER: 0,
-    };
+    const counts = createCodexPlanFilterCounts(oauthAccounts.length);
     oauthAccounts.forEach((account) => {
-      const bucket = wakeupAccountMetaMap.get(account.id)?.planBucket || 'FREE';
-      if (bucket in counts) {
-        counts[bucket as keyof typeof counts] += 1;
-      }
+      incrementCodexPlanFilterCount(counts, getCodexPlanFilterKey(account));
     });
     return counts;
-  }, [oauthAccounts, wakeupAccountMetaMap]);
-  const wakeupTierFilterOptions = useMemo<MultiSelectFilterOption[]>(() => {
-    const options: MultiSelectFilterOption[] = [
-      { value: 'FREE', label: `FREE (${wakeupTierCounts.FREE})` },
-      { value: 'PLUS', label: `PLUS (${wakeupTierCounts.PLUS})` },
-      { value: 'PRO', label: `PRO (${wakeupTierCounts.PRO})` },
-      { value: 'TEAM', label: `TEAM (${wakeupTierCounts.TEAM})` },
-      { value: 'ENTERPRISE', label: `ENTERPRISE (${wakeupTierCounts.ENTERPRISE})` },
-    ];
-    if (wakeupTierCounts.OTHER > 0) {
-      options.push({ value: 'OTHER', label: `OTHER (${wakeupTierCounts.OTHER})` });
-    }
-    return options;
-  }, [wakeupTierCounts]);
-  const [modelSelectionMemory, setModelSelectionMemory] = useState<WakeupModelSelectionMemory | null>(() =>
-    readWakeupModelSelectionMemory(),
+  }, [oauthAccounts]);
+  const wakeupTierFilterOptions = useMemo<MultiSelectFilterOption[]>(
+    () =>
+      buildCodexPlanFilterOptions(wakeupTierCounts, {
+        includeError: false,
+        pendingLabel: t('codex.pendingAuth.badge', '待授权'),
+        chatgptPlanLabel: t('chatgptPlan.title'),
+      }),
+    [t, wakeupTierCounts],
+  );
+  const savedModelSelection = useDurableUiSetting(CODEX_WAKEUP_MODEL_SELECTION_STORAGE_KEY);
+  const modelSelectionMemory = useMemo(
+    () => readWakeupModelSelectionMemory(savedModelSelection),
+    [savedModelSelection],
   );
   const resolvedModelSelection = useMemo<WakeupModelSelectionMemory>(() => {
     if (!defaultModelPreset) {
@@ -963,8 +1035,11 @@ export function CodexWakeupContent({
     scrollKey: taskModalErrorScrollKey,
     set: setTaskModalError,
   } = useModalErrorState();
+  const taskValidation = useWakeupTaskValidation(taskDraft, showTaskModal);
+  useEffect(() => { setTaskModalError(null); }, [taskDraft, showTaskModal, setTaskModalError]);
   const [taskAccountFilters, setTaskAccountFilters] = useState<AccountPickerFilters>(createEmptyAccountPickerFilters());
   const [showPresetModal, setShowPresetModal] = useState(false);
+  const [presetModalSource, setPresetModalSource] = useState<'task' | 'test' | 'page'>('page');
   const [presetDraft, setPresetDraft] = useState<PresetDraft>(createEmptyPresetDraft());
   const {
     message: presetModalError,
@@ -977,9 +1052,11 @@ export function CodexWakeupContent({
     if (openPresetManagerSignal <= 0) return;
     setPresetDraft(createEmptyPresetDraft());
     clearPresetModalError();
+    setPresetModalSource('page');
     setShowPresetModal(true);
   }, [clearPresetModalError, openPresetManagerSignal]);
   const [showTestModal, setShowTestModal] = useState(false);
+  const [testModalVariant, setTestModalVariant] = useState<'standard' | 'fullQuota'>('standard');
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [testAccountIds, setTestAccountIds] = useState<string[]>([]);
   const [testPrompt, setTestPrompt] = useState('');
@@ -994,19 +1071,26 @@ export function CodexWakeupContent({
     set: setTestModalError,
   } = useModalErrorState();
   const [testAccountFilters, setTestAccountFilters] = useState<AccountPickerFilters>(createEmptyAccountPickerFilters());
+  const [testAccountSortBy, setTestAccountSortBy] = useState<WakeupAccountSortBy>('default');
+  const [testAccountSortDirection, setTestAccountSortDirection] =
+    useState<WakeupAccountSortDirection>('asc');
   const activeTestRunTokenRef = useRef(0);
   const activeTestScopeIdRef = useRef<string | null>(null);
+  const handledOpenTestRequestSignalRef = useRef<number | null>(null);
   const [executionSession, setExecutionSession] = useState<ExecutionSessionState | null>(null);
+  const [executionSessionFromHistory, setExecutionSessionFromHistory] = useState(false);
   const [executionFilter, setExecutionFilter] = useState<ExecutionRecordFilter>('all');
   const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
   const [showRuntimeGuideModal, setShowRuntimeGuideModal] = useState(false);
   const [runtimeGuideRefreshing, setRuntimeGuideRefreshing] = useState(false);
-  const [runtimeGuideAutoShown, setRuntimeGuideAutoShown] = useState(false);
   const [runtimeConfigDraft, setRuntimeConfigDraft] = useState<RuntimeConfigDraft>(() =>
     createRuntimeConfigDraft(runtime),
   );
   const [runtimeConfigDirty, setRuntimeConfigDirty] = useState(false);
   const [runtimeGuideConfigError, setRuntimeGuideConfigError] = useState<string | null>(null);
+  const modalFocus = useWakeupModalFocus({ task: showTaskModal, test: showTestModal,
+    history: showHistoryModal, results: Boolean(executionSession), preset: showPresetModal,
+    runtime: showRuntimeGuideModal }, taskValidation.dialog);
   const showCodexCliInput = true;
   const showNodeInput = true;
   const showRuntimeConfigCard = true;
@@ -1015,8 +1099,7 @@ export function CodexWakeupContent({
     ? t('codex.wakeup.installTitle')
     : t('codex.wakeup.runtimeConfigTitle');
   const rememberModelSelection = useCallback((selection: WakeupModelSelectionMemory) => {
-    setModelSelectionMemory(selection);
-    persistWakeupModelSelectionMemory(selection);
+    previewDurableUiSetting(CODEX_WAKEUP_MODEL_SELECTION_STORAGE_KEY, JSON.stringify(selection));
   }, []);
   const createEmptyTaskDraftWithRememberedModel = useCallback(() => {
     const draft = createEmptyTaskDraft(defaultModelPreset);
@@ -1084,20 +1167,6 @@ export function CodexWakeupContent({
   }, [error, executionSession, showRuntimeGuideModal, showTaskModal, showTestModal, setTaskModalError, setTestModalError]);
 
   useEffect(() => {
-    if (loading || runtime === null) {
-      return;
-    }
-    if (runtime.available) {
-      setRuntimeGuideAutoShown(false);
-      return;
-    }
-    if (!runtimeGuideAutoShown) {
-      setShowRuntimeGuideModal(true);
-      setRuntimeGuideAutoShown(true);
-    }
-  }, [loading, runtime, runtimeGuideAutoShown]);
-
-  useEffect(() => {
     if (!runtime || runtimeConfigDirty) {
       return;
     }
@@ -1107,10 +1176,6 @@ export function CodexWakeupContent({
   useEffect(() => {
     if (!resolvedModelSelection.modelPresetId) {
       return;
-    }
-    if (!isWakeupModelSelectionEqual(modelSelectionMemory, resolvedModelSelection)) {
-      setModelSelectionMemory(resolvedModelSelection);
-      persistWakeupModelSelectionMemory(resolvedModelSelection);
     }
     setTaskDraft((current) => {
       if (current.model || current.modelPresetId) {
@@ -1127,7 +1192,7 @@ export function CodexWakeupContent({
     setTestModelPresetId((current) => current || resolvedModelSelection.modelPresetId);
     setTestModel((current) => current || resolvedModelSelection.model);
     setTestModelReasoningEffort((current) => current || resolvedModelSelection.modelReasoningEffort);
-  }, [modelSelectionMemory, resolvedModelSelection]);
+  }, [resolvedModelSelection]);
 
   const selectedTaskPreset = useMemo(
     () => (taskDraft.modelPresetId ? modelPresetMap.get(taskDraft.modelPresetId) : undefined),
@@ -1234,7 +1299,7 @@ export function CodexWakeupContent({
         triggerType === 'test'
           ? t('codex.wakeup.testTitle')
           : taskName || t('codex.wakeup.resultsTitle'),
-      runtime: runtime,
+      runtime,
       startedAt: Date.now(),
       durationMs: undefined,
       total: accountIds.length,
@@ -1315,51 +1380,60 @@ export function CodexWakeupContent({
   );
 
   const buildTaskPreviewSession = useCallback(
-    (task: CodexWakeupTask): ExecutionSessionState => ({
-      runId: `preview:${task.id}`,
-      taskId: task.id,
-      triggerType: 'scheduled',
-      title: task.name,
-      runtime: runtime,
-      startedAt: 0,
-      durationMs: undefined,
-      total: task.account_ids.length,
-      completed: 0,
-      successCount: 0,
-      failureCount: 0,
-      taskName: task.name,
-      running: false,
-      preview: true,
-      errorText: undefined,
-      records: task.account_ids.map((accountId, index) => {
-        const account = accountMap.get(accountId);
-        const meta = wakeupAccountMetaMap.get(accountId);
-        return {
-          id: `preview:${task.id}:${accountId}:${index}`,
-          accountId,
-          accountEmail: meta?.email || (account?.email || accountId),
-          accountContextText:
-            meta?.contextText || (account ? resolveAccountContextText(account, t) : undefined),
-          triggerType: 'scheduled',
-          status: 'pending' as const,
-          prompt: task.prompt,
-          model: task.model,
-          modelDisplayName: task.model_display_name,
-          modelReasoningEffort: task.model_reasoning_effort,
-        };
-      }),
-    }),
-    [accountMap, runtime, t, wakeupAccountMetaMap],
+    (task: CodexWakeupTask, accountIds = resolveTaskAccountIds(task)): ExecutionSessionState => {
+      return {
+        runId: `preview:${task.id}`,
+        taskId: task.id,
+        triggerType: 'scheduled',
+        title: task.name,
+        runtime,
+        startedAt: 0,
+        durationMs: undefined,
+        total: accountIds.length,
+        completed: 0,
+        successCount: 0,
+        failureCount: 0,
+        taskName: task.name,
+        running: false,
+        preview: true,
+        errorText: undefined,
+        records: accountIds.map((accountId, index) => {
+          const account = accountMap.get(accountId);
+          const meta = wakeupAccountMetaMap.get(accountId);
+          return {
+            id: `preview:${task.id}:${accountId}:${index}`,
+            accountId,
+            accountEmail: meta?.email || (account?.email || accountId),
+            accountContextText:
+              meta?.contextText || (account ? resolveAccountContextText(account, t) : undefined),
+            triggerType: 'scheduled',
+            status: 'pending' as const,
+            prompt: task.prompt,
+            model: task.model,
+            modelDisplayName: task.model_display_name,
+            modelReasoningEffort: task.model_reasoning_effort,
+          };
+        }),
+      };
+    },
+    [accountMap, resolveTaskAccountIds, t, wakeupAccountMetaMap],
   );
 
   const openTaskExecutionDetails = useCallback(
     (task: CodexWakeupTask) => {
+      const preview = buildTaskPreviewSession(task);
       setExecutionSession((current) => {
         if (current?.taskId === task.id) {
           return current;
         }
-        return buildTaskPreviewSession(task);
+        return preview;
       });
+      if (task.use_api_service_pool) {
+        void loadCodexWakeupPoolAccounts().then(
+          (ids) => setExecutionSession((current) => current?.runId === preview.runId ? buildTaskPreviewSession(task, ids) : current),
+          (error) => setExecutionSession((current) => current?.runId === preview.runId ? { ...current, errorText: String(error) } : current),
+        );
+      }
     },
     [buildTaskPreviewSession],
   );
@@ -1382,7 +1456,12 @@ export function CodexWakeupContent({
         return current;
       }
 
-      const nextRecords = current.records.map<ExecutionRecordState>((record) => {
+      const snapshot = current.records[0];
+      const records = payload.account_ids ? buildExecutionSession(
+        payload.run_id, payload.trigger_type, payload.account_ids, snapshot?.prompt, payload.task_id,
+        payload.task_name, snapshot?.model, snapshot?.modelDisplayName, snapshot?.modelReasoningEffort,
+      ).records : current.records;
+      const nextRecords = records.map<ExecutionRecordState>((record) => {
         if (payload.current_account_id && record.accountId === payload.current_account_id) {
           if (payload.phase === 'account_started' && record.status === 'pending') {
             return { ...record, status: 'running' as const };
@@ -1429,27 +1508,47 @@ export function CodexWakeupContent({
         records: nextRecords,
       };
     });
-  }, []);
+  }, [buildExecutionSession]);
 
   useEffect(() => {
+    let active = true;
     let unlisten: UnlistenFn | undefined;
+    let unlistenQuota: UnlistenFn | undefined;
+    let unlistenTaskFinished: UnlistenFn | undefined;
+
+    void listen('codex://wakeup-task-finished', () => {
+      if (active) void loadAll(true);
+    }).then((fn) => {
+      if (active) unlistenTaskFinished = fn;
+      else fn();
+    });
+
+    void listen('codex://wakeup-quota-refreshed', () => {
+      if (active) void loadAll(true);
+    }).then((fn) => {
+      if (active) unlistenQuota = fn;
+      else fn();
+    });
 
     void listen<Record<string, unknown>>('codex://wakeup-progress', (event) => {
+      if (!active) return;
       const payload = fromRawWakeupProgressPayload(event.payload as never);
       applyProgressPayload(payload);
       if (payload.phase === 'batch_completed') {
-        void loadAll();
+        refreshHistory();
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (active) unlisten = fn;
+      else fn();
     });
 
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      active = false;
+      unlisten?.();
+      unlistenQuota?.();
+      unlistenTaskFinished?.();
     };
-  }, [applyProgressPayload, loadAll]);
+  }, [applyProgressPayload, loadAll, refreshHistory]);
 
   const previewRuns = useMemo(() => calculatePreviewRuns(taskDraft), [taskDraft]);
   const executionCounts = useMemo(() => {
@@ -1529,7 +1628,10 @@ export function CodexWakeupContent({
         if (query && !email.includes(query)) {
           return false;
         }
-        if (selectedPlanTypes.size > 0 && !selectedPlanTypes.has(meta?.planBucket || 'FREE')) {
+        if (
+          selectedPlanTypes.size > 0 &&
+          !selectedPlanTypes.has(meta?.planKey || getCodexPlanFilterKey(account))
+        ) {
           return false;
         }
         if (selectedTags.size > 0) {
@@ -1548,9 +1650,49 @@ export function CodexWakeupContent({
     [filterWakeupAccounts, taskAccountFilters],
   );
   const filteredTestAccounts = useMemo(
-    () => filterWakeupAccounts(testAccountFilters),
-    [filterWakeupAccounts, testAccountFilters],
+    () =>
+      [...filterWakeupAccounts(testAccountFilters)].sort((left, right) =>
+        compareWakeupAccountsBySort(
+          left,
+          right,
+          testAccountSortBy,
+          testAccountSortDirection,
+          wakeupAccountOrderIndex,
+        ),
+      ),
+    [
+      filterWakeupAccounts,
+      testAccountFilters,
+      testAccountSortBy,
+      testAccountSortDirection,
+      wakeupAccountOrderIndex,
+    ],
   );
+  const taskAccountPagination = usePagination({
+    items: filteredTaskAccounts,
+    storageKey: buildPaginationPageSizeStorageKey('CodexWakeupTaskAccounts'),
+    pageSizeOptions: WAKEUP_ACCOUNT_PAGE_SIZE_OPTIONS,
+    defaultPageSize: 50,
+  });
+  const testAccountPagination = usePagination({
+    items: filteredTestAccounts,
+    storageKey: buildPaginationPageSizeStorageKey('CodexWakeupTestAccounts'),
+    pageSizeOptions: WAKEUP_ACCOUNT_PAGE_SIZE_OPTIONS,
+    defaultPageSize: 50,
+  });
+
+  useEffect(() => {
+    taskAccountPagination.setCurrentPage(1);
+  }, [taskAccountFilters, taskAccountPagination.setCurrentPage]);
+
+  useEffect(() => {
+    testAccountPagination.setCurrentPage(1);
+  }, [
+    testAccountFilters,
+    testAccountSortBy,
+    testAccountSortDirection,
+    testAccountPagination.setCurrentPage,
+  ]);
   const allFilteredTaskSelected = useMemo(
     () =>
       filteredTaskAccounts.length > 0 &&
@@ -1563,34 +1705,6 @@ export function CodexWakeupContent({
       filteredTestAccounts.every((account) => testAccountIds.includes(account.id)),
     [filteredTestAccounts, testAccountIds],
   );
-
-  const hasEnabledQuotaResetTask = useCallback(
-    (tasks: CodexWakeupTask[]) =>
-      tasks.some((task) => task.enabled && task.schedule.kind === 'quota_reset'),
-    [],
-  );
-
-  const ensureCodexRefreshIntervalForQuotaReset = useCallback(async () => {
-    const config = await invoke<CodexWakeupGeneralConfig>('get_general_config');
-    if (config.codex_auto_refresh_minutes === QUOTA_RESET_MIN_REFRESH_MINUTES) {
-      return false;
-    }
-    await invoke('save_general_config', {
-      language: config.language,
-      theme: config.theme,
-      autoRefreshMinutes: config.auto_refresh_minutes,
-      codexAutoRefreshMinutes: QUOTA_RESET_MIN_REFRESH_MINUTES,
-      closeBehavior: config.close_behavior || 'ask',
-      opencodeAppPath: config.opencode_app_path ?? '',
-      antigravityAppPath: config.antigravity_app_path ?? '',
-      codexAppPath: config.codex_app_path ?? '',
-      vscodeAppPath: config.vscode_app_path ?? '',
-      opencodeSyncOnSwitch: config.opencode_sync_on_switch ?? false,
-      codexLaunchOnSwitch: config.codex_launch_on_switch ?? true,
-    });
-    window.dispatchEvent(new Event('config-updated'));
-    return true;
-  }, []);
 
   const copyCommand = useCallback(async (command: string) => {
     await navigator.clipboard.writeText(command);
@@ -1631,7 +1745,7 @@ export function CodexWakeupContent({
         contextText: resolveAccountContextText(account, t),
         planLabel: presentation.planLabel,
         planClass: presentation.planClass || 'unknown',
-        planBucket: resolveWakeupPlanBucket(presentation.planClass),
+        planKey: getCodexPlanFilterKey(account),
         quotaBadges: resolveWakeupQuotaBadges(presentation),
       };
       const maskedEmail = maskAccountText(meta.email);
@@ -1678,6 +1792,12 @@ export function CodexWakeupContent({
       filteredAccounts: CodexAccount[],
       allSelected: boolean,
       onToggleSelectAll: () => void,
+      sortConfig?: {
+        sortBy: WakeupAccountSortBy;
+        sortDirection: WakeupAccountSortDirection;
+        onSortByChange: (value: WakeupAccountSortBy) => void;
+        onToggleSortDirection: () => void;
+      },
     ) => (
       <>
         <div className="codex-wakeup-account-filter-toolbar">
@@ -1730,6 +1850,57 @@ export function CodexWakeupContent({
                 }))
               }
             />
+            {sortConfig && (
+              <div className="codex-wakeup-account-sort-controls">
+                <SingleSelectFilterDropdown
+                  value={sortConfig.sortBy}
+                  options={[
+                    {
+                      value: 'default',
+                      label: t('codex.wakeup.accountSort.default', '默认顺序'),
+                    },
+                    {
+                      value: 'hourly',
+                      label: t('codex.wakeup.accountSort.hourly', '按5h额度'),
+                    },
+                    {
+                      value: 'weekly',
+                      label: t('codex.wakeup.accountSort.weekly', '按周额度'),
+                    },
+                    {
+                      value: 'created_at',
+                      label: t('common.shared.sort.createdAt', '按创建时间'),
+                    },
+                    {
+                      value: 'email',
+                      label: t('codex.wakeup.accountSort.email', '按邮箱'),
+                    },
+                  ]}
+                  ariaLabel={t('common.shared.sortLabel', '排序')}
+                  icon={<ArrowDownWideNarrow size={14} />}
+                  onChange={(value) => sortConfig.onSortByChange(value as WakeupAccountSortBy)}
+                />
+                {sortConfig.sortBy !== 'default' && (
+                  <button
+                    type="button"
+                    className="sort-direction-btn codex-wakeup-account-sort-direction"
+                    onClick={sortConfig.onToggleSortDirection}
+                    title={
+                      sortConfig.sortDirection === 'desc'
+                        ? t('common.shared.sort.descTooltip', '当前：降序，点击切换为升序')
+                        : t('common.shared.sort.ascTooltip', '当前：升序，点击切换为降序')
+                    }
+                    aria-label={t('common.shared.sort.toggleDirection', '切换排序方向')}
+                  >
+                    {sortConfig.sortDirection === 'desc' ? (
+                      <ArrowDown size={15} />
+                    ) : (
+                      <ArrowUp size={15} />
+                    )}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
         <div className="codex-wakeup-account-selection-bar">
@@ -1792,9 +1963,10 @@ export function CodexWakeupContent({
     }
   }, [refreshRuntime, runtimeConfigDraft.codexCliPath, runtimeConfigDraft.nodePath]);
 
-  const openPresetModal = useCallback(() => {
+  const openPresetModal = useCallback((source: 'task' | 'test' | 'page' = 'page') => {
     setPresetDraft(createEmptyPresetDraft());
     setPresetModalError(null);
+    setPresetModalSource(source);
     setShowPresetModal(true);
   }, [setPresetModalError]);
 
@@ -1927,35 +2099,64 @@ export function CodexWakeupContent({
   );
 
   const openNewTaskModal = useCallback(async () => {
-    if (runtime && !runtime.available) {
-      openRuntimeGuideModal();
-      return;
-    }
     setTaskDraft(createEmptyTaskDraftWithRememberedModel());
     setTaskModalError(null);
     setTaskAccountFilters(createEmptyAccountPickerFilters());
     setShowTaskModal(true);
-  }, [createEmptyTaskDraftWithRememberedModel, openRuntimeGuideModal, runtime]);
+  }, [createEmptyTaskDraftWithRememberedModel]);
 
   const openEditTaskModal = useCallback((task: CodexWakeupTask) => {
-    setTaskDraft(buildTaskDraft(task, state.model_presets));
+    setTaskDraft(buildTaskDraft(task, state.model_presets, oauthAccountIdSet));
     setTaskModalError(null);
     setTaskAccountFilters(createEmptyAccountPickerFilters());
     setShowTaskModal(true);
-  }, [state.model_presets]);
+  }, [oauthAccountIdSet, state.model_presets]);
 
   const openTestModal = useCallback(async () => {
-    if (runtime && !runtime.available) {
-      openRuntimeGuideModal();
+    setTestModalError(null);
+    setTestModalVariant('standard');
+    setTestAccountFilters(createEmptyAccountPickerFilters());
+    setTestAccountSortBy('default');
+    setTestAccountSortDirection('asc');
+    setTestModelPresetId(resolvedModelSelection.modelPresetId);
+    setTestModel(resolvedModelSelection.model);
+    setTestModelReasoningEffort(resolvedModelSelection.modelReasoningEffort);
+    // 每次打开都回到默认通道，避免沿用上次选过的 CLI。
+    setShowTestModal(true);
+  }, [resolvedModelSelection]);
+
+  useEffect(() => {
+    if (!openTestRequest) return;
+    if (handledOpenTestRequestSignalRef.current === openTestRequest.signal) {
       return;
     }
+
+    handledOpenTestRequestSignalRef.current = openTestRequest.signal;
+    const nextVariant = openTestRequest.variant ?? 'standard';
+    const nextAccountIds = filterExistingWakeupAccountIds(
+      openTestRequest.accountIds,
+      oauthAccountIdSet,
+    );
+
     setTestModalError(null);
+    setTestModalVariant(nextVariant);
     setTestAccountFilters(createEmptyAccountPickerFilters());
+    setTestAccountSortBy(
+      openTestRequest.defaultSortBy ?? (nextVariant === 'fullQuota' ? 'hourly' : 'default'),
+    );
+    setTestAccountSortDirection(
+      openTestRequest.defaultSortDirection ?? (nextVariant === 'fullQuota' ? 'desc' : 'asc'),
+    );
+    setTestAccountIds(nextAccountIds);
     setTestModelPresetId(resolvedModelSelection.modelPresetId);
     setTestModel(resolvedModelSelection.model);
     setTestModelReasoningEffort(resolvedModelSelection.modelReasoningEffort);
     setShowTestModal(true);
-  }, [openRuntimeGuideModal, resolvedModelSelection, runtime]);
+
+    if (openTestRequest.notice) {
+      setNotice({ tone: 'success', text: openTestRequest.notice });
+    }
+  }, [oauthAccountIdSet, openTestRequest, resolvedModelSelection, setTestModalError]);
 
   const closeTaskModal = useCallback(() => {
     if (saving) return;
@@ -2014,31 +2215,28 @@ export function CodexWakeupContent({
     setTestModelReasoningEffort(resolvedModelSelection.modelReasoningEffort);
   }, [cancelRunningTest, resolvedModelSelection, testing]);
 
+  useEscCloseTopmost(showRuntimeGuideModal && modalFocus.top === 'runtime', closeRuntimeGuideModal, modalFocus.runtime);
+  useEscCloseTopmost(showPresetModal && modalFocus.top === 'preset', closePresetModal, modalFocus.preset);
+  useEscCloseTopmost(showTaskModal && modalFocus.top === 'task', closeTaskModal, modalFocus.task);
+  useEscCloseTopmost(showTestModal && modalFocus.top === 'test', closeTestModal, modalFocus.test);
+  useEscCloseTopmost(showHistoryModal && modalFocus.top === 'history', () => setShowHistoryModal(false), modalFocus.history);
+
   const persistTasks = useCallback(
     async (
       enabled: boolean,
       tasks: CodexWakeupTask[],
       modelPresets: CodexWakeupModelPreset[] = state.model_presets,
     ) => {
-      const refreshAdjusted =
-        enabled && hasEnabledQuotaResetTask(tasks)
-          ? await ensureCodexRefreshIntervalForQuotaReset()
-          : false;
       const next = await saveState(enabled, tasks, modelPresets);
       setNotice({
         tone: 'success',
-        text: enabled
-          ? refreshAdjusted
-            ? t('codex.wakeup.noticeSavedEnabledWithQuotaReset', {
-                count: next.tasks.length,
-                minutes: QUOTA_RESET_MIN_REFRESH_MINUTES,
-              })
-            : t('codex.wakeup.noticeSavedEnabled', { count: next.tasks.length })
-          : t('codex.wakeup.noticeSavedDisabled', { count: next.tasks.length }),
+        text: t(next.enabled ? 'codex.wakeup.noticeSavedEnabled' : 'codex.wakeup.noticeSavedDisabled', {
+          count: next.tasks.length,
+        }),
       });
       return next;
     },
-    [ensureCodexRefreshIntervalForQuotaReset, hasEnabledQuotaResetTask, saveState, state.model_presets, t],
+    [saveState, state.model_presets, t],
   );
 
   const toggleAllTasks = useCallback(async () => {
@@ -2075,28 +2273,38 @@ export function CodexWakeupContent({
   );
 
   const handleSaveTask = useCallback(async () => {
+    setTaskModalError(null);
+    taskValidation.clear();
     const trimmedName = taskDraft.name.trim();
     if (!trimmedName) {
-      setTaskModalError(t('codex.wakeup.taskNameRequired'));
+      taskValidation.report('name', t('codex.wakeup.taskNameRequired'));
       return;
     }
-    if (taskDraft.accountIds.length === 0) {
-      setTaskModalError(t('codex.wakeup.taskAccountsRequired'));
+    if (!taskDraft.useApiServicePool && taskDraft.accountIds.length === 0) {
+      taskValidation.report('accounts', t('codex.wakeup.taskAccountsRequired'));
       return;
     }
     if (!selectedTaskPreset) {
-      setTaskModalError(t('codex.wakeup.taskModelRequired'));
+      taskValidation.report('model', t('codex.wakeup.taskModelRequired'));
       return;
     }
     if (
       !taskDraft.modelReasoningEffort ||
       !selectedTaskPreset.allowed_reasoning_efforts.includes(taskDraft.modelReasoningEffort)
     ) {
-      setTaskModalError(t('codex.wakeup.taskReasoningEffortRequired'));
+      taskValidation.report('reasoning', t('codex.wakeup.taskReasoningEffortRequired'));
       return;
     }
     if (taskDraft.scheduleKind === 'weekly' && taskDraft.weeklyDays.length === 0) {
-      setTaskModalError(t('codex.wakeup.weeklyDaysRequired'));
+      taskValidation.report('weeklyDays', t('codex.wakeup.weeklyDaysRequired'));
+      return;
+    }
+    const quotaResetDelay = taskDraft.scheduleKind === 'quota_reset'
+      ? Number(taskDraft.quotaResetDelayMinutes)
+      : undefined;
+    if (quotaResetDelay !== undefined &&
+        (!Number.isInteger(quotaResetDelay) || quotaResetDelay < 0 || quotaResetDelay > 0xffff_ffff)) {
+      taskValidation.report('quotaResetDelay', t('codex.wakeup.quotaResetDelayInvalid'));
       return;
     }
     setTaskModalError(null);
@@ -2114,11 +2322,17 @@ export function CodexWakeupContent({
             )
           : 0
         : undefined;
+    const nextAccountIds = taskDraft.useApiServicePool ? [] : filterExistingWakeupAccountIds(taskDraft.accountIds, oauthAccountIdSet);
+    if (!taskDraft.useApiServicePool && nextAccountIds.length === 0) {
+      taskValidation.report('accounts', t('codex.wakeup.taskAccountsRequired'));
+      return;
+    }
     const nextTask: CodexWakeupTask = {
       id: taskDraft.id ?? crypto.randomUUID(),
       name: trimmedName,
       enabled: taskDraft.enabled,
-      account_ids: taskDraft.accountIds,
+      account_ids: nextAccountIds,
+      use_api_service_pool: taskDraft.useApiServicePool,
       prompt: taskDraft.prompt.trim() || undefined,
       model: selectedTaskPreset.model,
       model_display_name: selectedTaskPreset.name,
@@ -2134,6 +2348,7 @@ export function CodexWakeupContent({
             : undefined,
         quota_reset_window:
           taskDraft.scheduleKind === 'quota_reset' ? taskDraft.quotaResetWindow : undefined,
+        quota_reset_delay_minutes: quotaResetDelay,
         startup_delay_minutes: startupDelayMinutes,
       },
       created_at: existingTask?.created_at ?? taskDraft.createdAt ?? now,
@@ -2145,6 +2360,8 @@ export function CodexWakeupContent({
       last_failure_count: existingTask?.last_failure_count,
       last_duration_ms: existingTask?.last_duration_ms,
       next_run_at: existingTask?.next_run_at,
+      execution_mode: taskDraft.executionMode,
+      confirm_timeout_minutes: taskDraft.executionMode === 'confirm' ? taskDraft.confirmTimeoutMinutes : undefined,
     };
 
     const nextTasks = taskDraft.id
@@ -2157,14 +2374,28 @@ export function CodexWakeupContent({
     } catch (error) {
       setTaskModalError(String(error));
     }
-  }, [persistTasks, selectedTaskPreset, state.tasks, t, taskDraft]);
+  }, [oauthAccountIdSet, persistTasks, selectedTaskPreset, state.tasks, t, taskDraft, taskValidation.report, taskValidation.clear]);
 
   const handleRunTask = useCallback(
     async (task: CodexWakeupTask) => {
+      let accountIds: string[];
+      try {
+        accountIds = task.use_api_service_pool ? await loadCodexWakeupPoolAccounts() : resolveTaskAccountIds(task);
+      } catch (error) {
+        setNotice({ tone: 'error', text: String(error) });
+        return;
+      }
+      if (accountIds.length === 0) {
+        setNotice({
+          tone: 'error',
+          text: t(task.use_api_service_pool ? 'codex.wakeup.taskAccountsApiPoolEmpty' : 'codex.wakeup.taskAccountsRequired'),
+        });
+        return;
+      }
       const confirmed = await confirmDialog(
         t('codex.wakeup.manualRunConfirm', {
           name: task.name,
-          count: task.account_ids.length,
+          count: accountIds.length,
         }),
         {
           title: t('common.confirm', '确认'),
@@ -2178,11 +2409,12 @@ export function CodexWakeupContent({
       }
 
       const runId = crypto.randomUUID();
+      setExecutionSessionFromHistory(false);
       setExecutionSession(
         buildExecutionSession(
           runId,
           'manual_task',
-          task.account_ids,
+          accountIds,
           task.prompt,
           task.id,
           task.name,
@@ -2193,6 +2425,7 @@ export function CodexWakeupContent({
       );
       try {
         const result = await runTask(task.id, runId);
+        refreshHistory();
         await onRefreshAccounts();
         setExecutionSession((current) =>
           current && current.runId === runId
@@ -2241,14 +2474,15 @@ export function CodexWakeupContent({
               : t('codex.wakeup.noticeTaskFinished', { count: result.success_count }),
         });
       } catch (error) {
+        const text = String(error);
         setExecutionSession((current) =>
           current && current.runId === runId
-            ? { ...current, running: false, errorText: String(error) }
+            ? { ...current, running: false, errorText: text === 'CODEX_WAKEUP_POOL_EMPTY' ? t('codex.wakeup.taskAccountsApiPoolEmpty') : text }
             : current,
         );
       }
     },
-    [buildExecutionSession, onRefreshAccounts, runTask, t],
+    [buildExecutionSession, onRefreshAccounts, refreshHistory, resolveTaskAccountIds, runTask, t],
   );
 
   const handleRunTest = useCallback(async () => {
@@ -2274,6 +2508,7 @@ export function CodexWakeupContent({
     activeTestRunTokenRef.current = runToken;
     activeTestScopeIdRef.current = cancelScopeId;
     const promptValue = testPrompt.trim() || undefined;
+    setExecutionSessionFromHistory(false);
     setExecutionSession(
       buildExecutionSession(
         runId,
@@ -2298,6 +2533,7 @@ export function CodexWakeupContent({
         testModelReasoningEffort,
         cancelScopeId,
       );
+      refreshHistory();
       if (activeTestRunTokenRef.current !== runToken) {
         return;
       }
@@ -2380,6 +2616,7 @@ export function CodexWakeupContent({
   }, [
     buildExecutionSession,
     onRefreshAccounts,
+    refreshHistory,
     releaseTestScope,
     resolvedModelSelection,
     runTest,
@@ -2396,12 +2633,20 @@ export function CodexWakeupContent({
       kind: 'warning',
     });
     if (!confirmed) return;
-    await clearHistory();
-    setNotice({ tone: 'success', text: t('codex.wakeup.historyCleared') });
-  }, [clearHistory, t]);
+    setHistoryClearError(null);
+    try {
+      await clearHistory();
+      clearVisibleHistory();
+      setNotice({ tone: 'success', text: t('codex.wakeup.historyCleared') });
+    } catch (error) {
+      setHistoryClearError(String(error));
+    }
+  }, [clearHistory, clearVisibleHistory, t]);
 
   return (
-    <div className="wakeup-page codex-wakeup-content">
+    <div
+      className={`wakeup-page codex-wakeup-content${modalOnly ? ' codex-wakeup-modal-only' : ''}`}
+    >
       {notice && (
         <div className={`action-message ${notice.tone}`}>
           <span className="action-message-text">{notice.text}</span>
@@ -2431,31 +2676,26 @@ export function CodexWakeupContent({
           </div>
         </div>
         <div className="toolbar-right">
-          <button className="btn btn-primary" onClick={() => void openNewTaskModal()} disabled={oauthAccounts.length === 0}>
+          <button className="btn btn-primary" onClick={() => void openNewTaskModal()}>
             <Plus size={16} /> {t('codex.wakeup.addTask')}
           </button>
-          <button className="btn btn-secondary" onClick={openPresetModal}>
-            {t('codex.wakeup.managePresets')}
-          </button>
-          <button className="btn btn-secondary" onClick={() => void openTestModal()} disabled={oauthAccounts.length === 0}>
-            {t('codex.wakeup.testNow')}
-          </button>
-          <button className="btn btn-secondary" onClick={() => setShowHistoryModal(true)}>
-            {historyBatches.length > 0
-              ? `${t('codex.wakeup.historyTitle')} (${historyBatches.length})`
-              : t('codex.wakeup.historyTitle')}
-          </button>
-          <button className="btn btn-secondary" onClick={() => void refreshRuntime().catch(() => undefined)}>
-            <RefreshCw size={16} /> {t('codex.wakeup.refreshRuntime')}
-          </button>
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={openRuntimeGuideModal}
-            title={t('codex.wakeup.runtimeConfigTitle')}
-            aria-label={t('codex.wakeup.runtimeConfigTitle')}
-          >
-            <Settings size={14} />
-          </button>
+          <ResponsiveDisclosure>
+            <button className="btn btn-secondary" onClick={() => openPresetModal('page')}>
+              {t('codex.wakeup.managePresets')}
+            </button>
+            <button className="btn btn-secondary" onClick={() => void openTestModal()} disabled={oauthAccounts.length === 0}>
+              {t('codex.wakeup.testNow')}
+            </button>
+            <button className="btn btn-secondary" onClick={() => {
+              setHistoryClearError(null);
+              refreshHistory();
+              setShowHistoryModal(true);
+            }}>
+              {historyBatches.length > 0 && !historyMigrating && !historyReadError
+                ? `${t('codex.wakeup.historyTitle')} (${historyBatches.length})`
+                : t('codex.wakeup.historyTitle')}
+            </button>
+          </ResponsiveDisclosure>
         </div>
       </div>
 
@@ -2471,14 +2711,16 @@ export function CodexWakeupContent({
           </div>
           <h3>{t('codex.wakeup.emptyTitle')}</h3>
           <p>{t('codex.wakeup.emptyDesc')}</p>
-          <button className="btn btn-primary" onClick={() => void openNewTaskModal()} disabled={oauthAccounts.length === 0}>
+          <button className="btn btn-primary" onClick={() => void openNewTaskModal()}>
             <Plus size={18} /> {t('codex.wakeup.addTask')}
           </button>
         </div>
       ) : (
         <div className="wakeup-task-grid">
           {sortedTasks.map((task) => {
-            const accountLabels = task.account_ids.map((accountId) => {
+            const lastResult = getCodexWakeupTaskResult(task, t);
+            const existingTaskAccountIds = resolveTaskAccountIds(task);
+            const accountLabels = existingTaskAccountIds.map((accountId) => {
               const meta = wakeupAccountMetaMap.get(accountId);
               const value = meta?.email || accountMap.get(accountId)?.email || accountId;
               return maskAccountText(value);
@@ -2540,7 +2782,7 @@ export function CodexWakeupContent({
 
                 <div className="wakeup-task-section">
                   <div className="wakeup-task-meta wakeup-task-meta-accounts">
-                    <span>{t('codex.wakeup.taskAccountsLabel')}: {formatSelectionPreview(accountLabels)}</span>
+                    <span>{t('codex.wakeup.taskAccountsLabel')}: {task.use_api_service_pool ? t('codex.wakeup.taskAccountsApiPool') : formatSelectionPreview(accountLabels)}</span>
                   </div>
                   {(task.model || task.model_reasoning_effort) && (
                     <div className="wakeup-task-meta wakeup-task-meta-prompt">
@@ -2563,9 +2805,14 @@ export function CodexWakeupContent({
 
                 <div className="wakeup-task-section wakeup-task-section-muted">
                   <div className="wakeup-task-meta wakeup-task-meta-status">
-                    <span>{t('codex.wakeup.lastStatusLabel')}: {formatTaskLastResult(task, t)}</span>
+                    <span>{t('codex.wakeup.lastStatusLabel')}: {lastResult.summary}</span>
                     <span>{t('codex.wakeup.lastDurationLabel')}: {formatDuration(task.last_duration_ms)}</span>
                   </div>
+                  {lastResult.accountError && (
+                    <div className="wakeup-task-meta">
+                      <span>{lastResult.accountError}</span>
+                    </div>
+                  )}
                   <div className="wakeup-task-meta wakeup-task-meta-timeline">
                     <span>{t('codex.wakeup.lastRunLabel', { time: formatDateTime(task.last_run_at) })}</span>
                     <span>{t('codex.wakeup.nextRunLabel', { time: formatDateTime(task.next_run_at) })}</span>
@@ -2578,14 +2825,24 @@ export function CodexWakeupContent({
       )}
 
       {showRuntimeGuideModal && (
-        <div className="modal-overlay" onClick={closeRuntimeGuideModal}>
+        <div className="modal-overlay" style={{ zIndex: 10030 }}>
           <div
+            ref={modalFocus.runtime} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-runtime-title"
             className="modal wakeup-modal codex-wakeup-runtime-guide-modal"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="modal-header">
-              <h2>{runtimeGuideTitle}</h2>
-              <button className="modal-close" onClick={closeRuntimeGuideModal} disabled={runtimeGuideRefreshing}>
+              <button
+                className="btn btn-secondary icon-only"
+                onClick={closeRuntimeGuideModal}
+                title={t('common.back', '返回')}
+                aria-label={t('common.back', '返回')}
+                disabled={runtimeGuideRefreshing}
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <h2 id="codex-wakeup-runtime-title">{runtimeGuideTitle}</h2>
+              <button className="modal-close" aria-label={t('common.close')} onClick={closeRuntimeGuideModal} disabled={runtimeGuideRefreshing}>
                 <X />
               </button>
             </div>
@@ -2675,11 +2932,22 @@ export function CodexWakeupContent({
       )}
 
       {showPresetModal && (
-        <div className="modal-overlay codex-wakeup-preset-overlay" onClick={closePresetModal}>
-          <div className="modal modal-lg wakeup-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="modal-overlay codex-wakeup-preset-overlay">
+          <div ref={modalFocus.preset} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-preset-title" className="modal modal-lg wakeup-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
-              <h2>{t('codex.wakeup.presetManagerTitle')}</h2>
-              <button className="modal-close" onClick={closePresetModal} disabled={saving}>
+              {presetModalSource !== 'page' && (
+                <button
+                  className="btn btn-secondary icon-only"
+                  onClick={closePresetModal}
+                  title={t('common.back', '返回')}
+                  aria-label={t('common.back', '返回')}
+                  disabled={saving}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+              )}
+              <h2 id="codex-wakeup-preset-title">{t('codex.wakeup.presetManagerTitle')}</h2>
+              <button className="modal-close" aria-label={t('common.close')} onClick={closePresetModal} disabled={saving}>
                 <X />
               </button>
             </div>
@@ -2775,23 +3043,23 @@ export function CodexWakeupContent({
 
               <div className="wakeup-form-group">
                 <label>{t('codex.wakeup.presetDefaultReasoningLabel')}</label>
-                <select
-                  className="wakeup-input"
+                <WakeupSingleSelectDropdown
                   value={presetDraft.defaultReasoningEffort}
-                  onChange={(event) =>
+                  options={[
+                    { value: '', label: t('codex.wakeup.selectReasoningPlaceholder') },
+                    ...presetDraft.allowedReasoningEfforts.map((effort) => ({
+                      value: effort,
+                      label: reasoningEffortLabel(effort, t),
+                    })),
+                  ]}
+                  placeholder={t('codex.wakeup.selectReasoningPlaceholder')}
+                  onSelect={(value) =>
                     setPresetDraft((current) => ({
                       ...current,
-                      defaultReasoningEffort: event.target.value as CodexWakeupReasoningEffort,
+                      defaultReasoningEffort: value as CodexWakeupReasoningEffort,
                     }))
                   }
-                >
-                  <option value="">{t('codex.wakeup.selectReasoningPlaceholder')}</option>
-                  {presetDraft.allowedReasoningEfforts.map((effort) => (
-                    <option key={effort} value={effort}>
-                      {reasoningEffortLabel(effort, t)}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
             </div>
             <div className="modal-footer">
@@ -2821,28 +3089,33 @@ export function CodexWakeupContent({
       )}
 
       {showTaskModal && (
-        <div className="modal-overlay" onClick={closeTaskModal}>
-          <div className="modal modal-lg wakeup-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="modal-overlay">
+          <div ref={taskValidation.dialog} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-task-title" tabIndex={-1} className="modal modal-lg wakeup-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
-              <h2>{taskDraft.id ? t('codex.wakeup.editTaskTitle') : t('codex.wakeup.createTaskTitle')}</h2>
-              <button className="modal-close" onClick={closeTaskModal}>
+              <button className="btn btn-secondary icon-only" onClick={closeTaskModal} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
+              <h2 id="codex-wakeup-task-title">{taskDraft.id ? t('codex.wakeup.editTaskTitle') : t('codex.wakeup.createTaskTitle')}</h2>
+              <button className="modal-close" aria-label={t('common.close')} onClick={closeTaskModal}>
                 <X />
               </button>
             </div>
             <div className="modal-body codex-wakeup-modal-body">
               <ModalErrorMessage message={taskModalError} scrollKey={taskModalErrorScrollKey} />
-              <div className="wakeup-form-group">
-                <label>{t('codex.wakeup.taskNameLabel')}</label>
+              <div className="wakeup-form-group" data-wakeup-field="name">
+                <label htmlFor="codex-wakeup-task-name">{t('codex.wakeup.taskNameLabel')}</label>
                 <input
+                  id="codex-wakeup-task-name"
                   className="wakeup-input"
+                  aria-invalid={taskValidation.invalid('name')}
+                  aria-describedby={taskValidation.invalid('name') ? 'wakeup-field-name-error' : undefined}
                   value={taskDraft.name}
                   onChange={(event) => setTaskDraft((current) => ({ ...current, name: event.target.value }))}
                   placeholder={t('codex.wakeup.taskNamePlaceholder')}
                 />
+                {taskValidation.message('name')}
               </div>
 
               <div className="wakeup-form-group">
-                <label>{t('common.status', '状态')}</label>
+                <label>{t('common.status')}</label>
                 <div className="wakeup-toggle-group">
                   <button
                     className={`btn btn-secondary ${taskDraft.enabled ? 'is-active' : ''}`}
@@ -2859,8 +3132,22 @@ export function CodexWakeupContent({
                 </div>
               </div>
 
-              <div className="wakeup-form-group">
+              <div className="wakeup-form-group" data-wakeup-field="accounts" tabIndex={-1}>
                 <label>{t('codex.wakeup.taskAccountsLabel')}</label>
+                {taskValidation.message('accounts')}
+                <div className="wakeup-toggle-group">
+                  <button type="button" className={`btn btn-secondary ${!taskDraft.useApiServicePool ? 'is-active' : ''}`}
+                    onClick={() => setTaskDraft((current) => ({ ...current, useApiServicePool: false }))}>
+                    {t('codex.wakeup.taskAccountsManual')}
+                  </button>
+                  <button type="button" className={`btn btn-secondary ${taskDraft.useApiServicePool ? 'is-active' : ''}`}
+                    onClick={() => setTaskDraft((current) => ({ ...current, useApiServicePool: true }))}>
+                    {t('codex.wakeup.taskAccountsApiPool')}
+                  </button>
+                </div>
+                {taskDraft.useApiServicePool ? (
+                  <p className="wakeup-hint">{t('codex.wakeup.taskAccountsApiPoolHint')}</p>
+                ) : <>
                 <p className="wakeup-hint">{t('codex.wakeup.taskAccountsHint')}</p>
                 {renderAccountPickerFilters(
                   taskAccountFilters,
@@ -2889,7 +3176,7 @@ export function CodexWakeupContent({
                   </div>
                 ) : (
                   <div className="wakeup-chip-list codex-wakeup-account-list">
-                    {filteredTaskAccounts.map((account) => {
+                    {taskAccountPagination.pageItems.map((account) => {
                     const checked = taskDraft.accountIds.includes(account.id);
                     return renderWakeupAccountOption(account, checked, () =>
                       setTaskDraft((current) => ({
@@ -2902,18 +3189,36 @@ export function CodexWakeupContent({
                   })}
                   </div>
                 )}
+                {filteredTaskAccounts.length > 0 && (
+                  <PaginationControls
+                    totalItems={taskAccountPagination.totalItems}
+                    currentPage={taskAccountPagination.currentPage}
+                    totalPages={taskAccountPagination.totalPages}
+                    pageSize={taskAccountPagination.pageSize}
+                    pageSizeOptions={taskAccountPagination.pageSizeOptions}
+                    rangeStart={taskAccountPagination.rangeStart}
+                    rangeEnd={taskAccountPagination.rangeEnd}
+                    canGoPrevious={taskAccountPagination.canGoPrevious}
+                    canGoNext={taskAccountPagination.canGoNext}
+                    onPageSizeChange={taskAccountPagination.setPageSize}
+                    onPreviousPage={taskAccountPagination.goToPreviousPage}
+                    onNextPage={taskAccountPagination.goToNextPage}
+                  />
+                )}
+                </>}
               </div>
 
               <div className="wakeup-form-group">
                 <div className="codex-wakeup-inline-header">
                   <label>{t('codex.wakeup.taskModelLabel')}</label>
-                  <button type="button" className="btn btn-secondary" onClick={openPresetModal}>
+                  <button type="button" className="btn btn-secondary" onClick={() => openPresetModal('task')}>
                     {t('codex.wakeup.managePresets')}
                   </button>
                 </div>
                 <p className="wakeup-hint">{t('codex.wakeup.taskModelHint')}</p>
                 <div className="codex-wakeup-dual-select">
-                  <div className="codex-wakeup-dual-select-field">
+                  <div className="codex-wakeup-dual-select-field" data-wakeup-field="model" tabIndex={-1}>
+                    {taskValidation.message('model')}
                     <WakeupSingleSelectDropdown
                       value={taskDraft.modelPresetId}
                       options={modelPresetOptions}
@@ -2921,7 +3226,8 @@ export function CodexWakeupContent({
                       onSelect={handleSelectTaskPreset}
                     />
                   </div>
-                  <div className="codex-wakeup-dual-select-field codex-wakeup-dual-select-field-compact">
+                  <div className="codex-wakeup-dual-select-field codex-wakeup-dual-select-field-compact" data-wakeup-field="reasoning" tabIndex={-1}>
+                    {taskValidation.message('reasoning')}
                     <WakeupSingleSelectDropdown
                       value={taskDraft.modelReasoningEffort}
                       options={taskReasoningOptions}
@@ -2996,6 +3302,24 @@ export function CodexWakeupContent({
                         )}
                       </div>
                       <p className="wakeup-hint">{t('codex.wakeup.quotaResetWindowHint')}</p>
+                    </div>
+                    <div className="wakeup-form-group" data-wakeup-field="quotaResetDelay">
+                      <label htmlFor="codex-wakeup-quota-reset-delay">{t('codex.wakeup.quotaResetDelayLabel')}</label>
+                      <div className="wakeup-inline-row">
+                        <input
+                          id="codex-wakeup-quota-reset-delay"
+                          type="number"
+                          min={0}
+                          step={1}
+                          className="wakeup-input wakeup-input-small"
+                          value={taskDraft.quotaResetDelayMinutes}
+                          aria-invalid={taskValidation.invalid('quotaResetDelay')}
+                          aria-describedby={taskValidation.invalid('quotaResetDelay') ? 'wakeup-field-quotaResetDelay-error' : undefined}
+                          onChange={(event) => setTaskDraft((current) => ({ ...current, quotaResetDelayMinutes: event.target.value }))}
+                        />
+                        <span>{t('settings.general.minutes')}</span>
+                      </div>
+                      {taskValidation.message('quotaResetDelay')}
                     </div>
                   </>
                 )}
@@ -3077,8 +3401,9 @@ export function CodexWakeupContent({
 
               {taskDraft.scheduleKind === 'weekly' && (
                 <>
-                  <div className="wakeup-form-group">
+                  <div className="wakeup-form-group" data-wakeup-field="weeklyDays" tabIndex={-1}>
                     <label>{t('codex.wakeup.weeklyDaysLabel')}</label>
+                    {taskValidation.message('weeklyDays')}
                     <div className="wakeup-chip-grid">
                       {WEEKDAY_OPTIONS.map((item) => {
                         const active = taskDraft.weeklyDays.includes(item.value);
@@ -3143,6 +3468,44 @@ export function CodexWakeupContent({
               )}
 
               <div className="wakeup-form-group">
+                <label>{t('wakeup.form.executionMode')}</label>
+                <WakeupSingleSelectDropdown
+                  value={taskDraft.executionMode}
+                  options={[
+                    { value: 'auto', label: t('wakeup.form.executionModeAuto') },
+                    { value: 'confirm', label: t('wakeup.form.executionModeConfirm') },
+                  ]}
+                  placeholder={t('wakeup.form.executionMode')}
+                  onSelect={(value) =>
+                    setTaskDraft((current) => ({
+                      ...current,
+                      executionMode: value as 'auto' | 'confirm',
+                    }))
+                  }
+                />
+              </div>
+
+              {taskDraft.executionMode === 'confirm' && (
+                <div className="wakeup-form-group">
+                  <label>{t('wakeup.form.confirmTimeout')}</label>
+                  <div className="wakeup-input-with-unit">
+                    <input
+                      className="wakeup-input"
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={taskDraft.confirmTimeoutMinutes}
+                      onChange={(event) => {
+                        const value = Math.min(60, Math.max(1, Number(event.target.value)));
+                        setTaskDraft((current) => ({ ...current, confirmTimeoutMinutes: value }));
+                      }}
+                    />
+                    <span>{t('settings.general.minutes')}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="wakeup-form-group">
                 <label>{t('codex.wakeup.promptLabel')}</label>
                 <textarea
                   className="token-input codex-wakeup-prompt-input"
@@ -3190,18 +3553,23 @@ export function CodexWakeupContent({
       )}
 
       {showTestModal && (
-        <div className="modal-overlay" onClick={closeTestModal}>
-          <div className="modal modal-lg wakeup-modal wakeup-test-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="modal-overlay">
+          <div ref={modalFocus.test} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-test-title" className="modal modal-lg wakeup-modal wakeup-test-modal codex-wakeup-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
-              <h2>{t('codex.wakeup.testTitle')}</h2>
-              <button className="modal-close" onClick={closeTestModal}>
+              <button className="btn btn-secondary icon-only" onClick={closeTestModal} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
+              <h2 id="codex-wakeup-test-title">{t('codex.wakeup.testTitle')}</h2>
+              <button className="modal-close" aria-label={t('common.close')} onClick={closeTestModal}>
                 <X />
               </button>
             </div>
             <div className="modal-body codex-wakeup-modal-body">
               <ModalErrorMessage message={testModalError} scrollKey={testModalErrorScrollKey} />
               <div className="wakeup-form-group">
-                <label>{t('codex.wakeup.testAccountsLabel')}</label>
+                <label>
+                  {testModalVariant === 'fullQuota'
+                    ? t('codex.wakeup.fullQuotaAccountsLabel', '选择要唤醒的账号')
+                    : t('codex.wakeup.testAccountsLabel')}
+                </label>
                 {renderAccountPickerFilters(
                   testAccountFilters,
                   setTestAccountFilters,
@@ -3216,6 +3584,15 @@ export function CodexWakeupContent({
                       }
                       return Array.from(new Set([...current, ...visibleIds]));
                     }),
+                  {
+                    sortBy: testAccountSortBy,
+                    sortDirection: testAccountSortDirection,
+                    onSortByChange: setTestAccountSortBy,
+                    onToggleSortDirection: () =>
+                      setTestAccountSortDirection((current) =>
+                        current === 'desc' ? 'asc' : 'desc',
+                      ),
+                  },
                 )}
                 {filteredTestAccounts.length === 0 ? (
                   <div className="codex-wakeup-account-empty">
@@ -3223,7 +3600,7 @@ export function CodexWakeupContent({
                   </div>
                 ) : (
                   <div className="wakeup-chip-list codex-wakeup-account-list">
-                    {filteredTestAccounts.map((account) => {
+                    {testAccountPagination.pageItems.map((account) => {
                     const checked = testAccountIds.includes(account.id);
                     return renderWakeupAccountOption(account, checked, () =>
                       setTestAccountIds((current) =>
@@ -3235,11 +3612,27 @@ export function CodexWakeupContent({
                   })}
                   </div>
                 )}
+                {filteredTestAccounts.length > 0 && (
+                  <PaginationControls
+                    totalItems={testAccountPagination.totalItems}
+                    currentPage={testAccountPagination.currentPage}
+                    totalPages={testAccountPagination.totalPages}
+                    pageSize={testAccountPagination.pageSize}
+                    pageSizeOptions={testAccountPagination.pageSizeOptions}
+                    rangeStart={testAccountPagination.rangeStart}
+                    rangeEnd={testAccountPagination.rangeEnd}
+                    canGoPrevious={testAccountPagination.canGoPrevious}
+                    canGoNext={testAccountPagination.canGoNext}
+                    onPageSizeChange={testAccountPagination.setPageSize}
+                    onPreviousPage={testAccountPagination.goToPreviousPage}
+                    onNextPage={testAccountPagination.goToNextPage}
+                  />
+                )}
               </div>
               <div className="wakeup-form-group">
                 <div className="codex-wakeup-inline-header">
                   <label>{t('codex.wakeup.testModelLabel')}</label>
-                  <button type="button" className="btn btn-secondary" onClick={openPresetModal}>
+                  <button type="button" className="btn btn-secondary" onClick={() => openPresetModal('test')}>
                     {t('codex.wakeup.managePresets')}
                   </button>
                 </div>
@@ -3292,7 +3685,8 @@ export function CodexWakeupContent({
               <button className="btn btn-secondary" onClick={closeTestModal} disabled={testing}>
                 {t('common.cancel')}
               </button>
-              <button className="btn btn-primary" onClick={() => void handleRunTest()} disabled={testing || !runtime?.available}>
+              {/* 手动测试默认走 API 直连，不要求本机安装 Codex CLI。 */}
+              <button className="btn btn-primary" onClick={() => void handleRunTest()} disabled={testing}>
                 {testing ? <RefreshCw size={16} className="loading-spinner" /> : <Play size={16} />}
                 {testing ? t('codex.wakeup.testing') : t('codex.wakeup.startTest')}
               </button>
@@ -3302,17 +3696,33 @@ export function CodexWakeupContent({
       )}
 
       {showHistoryModal && (
-        <div className="modal-overlay" onClick={() => setShowHistoryModal(false)}>
-          <div className="modal wakeup-modal wakeup-history-modal codex-wakeup-history-modal" onClick={(event) => event.stopPropagation()}>
+        <div className="modal-overlay">
+          <div ref={modalFocus.history} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-history-title" className="modal wakeup-modal wakeup-history-modal codex-wakeup-history-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
-              <h2>{t('codex.wakeup.historyTitle')}</h2>
-              <button className="modal-close" onClick={() => setShowHistoryModal(false)}>
+              <button className="btn btn-secondary icon-only" onClick={() => setShowHistoryModal(false)} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
+              <h2 id="codex-wakeup-history-title">{t('codex.wakeup.historyTitle')}</h2>
+              <button className="modal-close" aria-label={t('common.close')} onClick={() => setShowHistoryModal(false)}>
                 <X />
               </button>
             </div>
             <div className="modal-body">
+              {historyMigrating && <p className="wakeup-hint" role="status">{t('common.historyRestoring')}</p>}
+              {historyLoading && !historyMigrating && historyBatches.length === 0 && (
+                <p className="wakeup-hint" role="status">{t('common.loading')}</p>
+              )}
+              {historyReadError && (
+                <div role="alert">
+                  <p className="wakeup-hint">{historyReadError === LOCAL_HISTORY_TIMEOUT
+                    ? t('common.dataQueryBusy') : historyReadError}</p>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => refreshHistory(true)}>
+                    {t('common.retry')}
+                  </button>
+                </div>
+              )}
+              {historyClearError && <p className="wakeup-hint" role="alert">{historyClearError}</p>}
               {historyBatches.length === 0 ? (
-                <p className="wakeup-hint">{t('codex.wakeup.historyEmptyDesc')}</p>
+                !historyLoading && !historyMigrating && !historyReadError
+                  && <p className="wakeup-hint">{t('codex.wakeup.historyEmptyDesc')}</p>
               ) : (
                 <ul className="codex-wakeup-history-run-list">
                   {historyBatches.map((batch) => {
@@ -3346,6 +3756,7 @@ export function CodexWakeupContent({
                               className="btn btn-secondary codex-wakeup-history-detail-btn"
                               onClick={() => {
                                 setShowHistoryModal(false);
+                                setExecutionSessionFromHistory(true);
                                 setExecutionSession(buildExecutionSessionFromHistory(batch));
                               }}
                             >
@@ -3389,28 +3800,32 @@ export function CodexWakeupContent({
       {executionSession && (
         <div
           className="modal-overlay"
-          onClick={() => {
-            if (!executionSession.running) {
-              setExecutionSession(null);
-            }
-          }}
         >
           <div
+            ref={modalFocus.results} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="codex-wakeup-results-title"
             className="modal codex-wakeup-modal codex-wakeup-results-modal"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="modal-header">
-              <h2>{t('codex.wakeup.resultsTitle')}</h2>
+              {executionSessionFromHistory && !executionSession.running && (
+                <button className="btn btn-secondary icon-only" onClick={() => {
+                  setExecutionSession(null);
+                  setExecutionSessionFromHistory(false);
+                  setShowHistoryModal(true);
+                }} title={t('common.back', '返回')} aria-label={t('common.back', '返回')}><ChevronLeft size={14} /></button>
+              )}
+              <h2 id="codex-wakeup-results-title">{t('codex.wakeup.resultsTitle')}</h2>
               <button
                 className="modal-close"
-                onClick={() => setExecutionSession(null)}
+                aria-label={t('common.close')}
+                onClick={() => { setExecutionSession(null); setExecutionSessionFromHistory(false); }}
                 disabled={executionSession.running}
               >
                 <X />
               </button>
             </div>
             <div className="modal-body codex-wakeup-modal-body codex-wakeup-results-body">
-              <ModalErrorMessage message={executionSession.errorText} />
+              <ModalErrorMessage message={executionSession.errorText ? codexBackgroundError(executionSession.errorText, t) : undefined} />
               <section className="codex-wakeup-results-summary-bar">
                 <div className="codex-wakeup-results-summary-copy">
                   <div className="codex-wakeup-results-summary-head">
@@ -3489,7 +3904,9 @@ export function CodexWakeupContent({
               <div className="codex-wakeup-results-runtime-meta">
                 <span>{t('codex.wakeup.runtimeCardTitle')}</span>
                 <strong className="codex-wakeup-runtime-path">
-                  {executionSession.runtime?.binary_path || t('codex.wakeup.runtimeUnknownPath')}
+                  {executionSession.runtime?.binary_path ||
+                    executionSession.runtime?.message ||
+                    t('codex.wakeup.runtimeUnknownPath')}
                 </strong>
                 {(executionSession.runtime?.version ||
                   executionSession.runtime?.source ||
@@ -3565,7 +3982,7 @@ export function CodexWakeupContent({
                             ? t('codex.wakeup.executionRunningDesc')
                             : record.status === 'success'
                               ? record.reply || t('codex.wakeup.historyNoReply')
-                              : record.error || t('codex.wakeup.historyUnknownError')}
+                              : record.error ? codexBackgroundError(record.error, t) : t('codex.wakeup.historyUnknownError')}
                       </p>
                       <div className="codex-wakeup-execution-row-meta">
                         {record.timestamp && <span>{formatHistoryTimestamp(record.timestamp)}</span>}
@@ -3590,7 +4007,7 @@ export function CodexWakeupContent({
               )}
               <button
                 className="btn btn-primary codex-wakeup-results-close-btn"
-                onClick={() => setExecutionSession(null)}
+                onClick={() => { setExecutionSession(null); setExecutionSessionFromHistory(false); }}
                 disabled={executionSession.running}
               >
                 {t('common.close', '关闭')}

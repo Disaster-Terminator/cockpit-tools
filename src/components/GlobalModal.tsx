@@ -1,13 +1,36 @@
 import { X } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useGlobalModalStore, type GlobalModalAction } from '../stores/useGlobalModalStore';
+import { useEscClose } from '../hooks/useEscClose';
+import { useEnterConfirm } from '../hooks/useEnterConfirm';
 import './GlobalModal.css';
 
 function resolveActionClass(variant: GlobalModalAction['variant']): string {
   if (variant === 'danger') return 'btn btn-danger';
   if (variant === 'secondary') return 'btn btn-secondary';
   return 'btn btn-primary';
+}
+
+/** Prefer danger, then the rightmost primary/default action for Enter confirm. */
+function resolveEnterConfirmAction(actions: GlobalModalAction[]): GlobalModalAction | null {
+  const enabled = actions.filter((action) => !action.disabled);
+  if (enabled.length === 0) return null;
+
+  const danger = [...enabled].reverse().find((action) => action.variant === 'danger');
+  if (danger) return danger;
+
+  const primary = [...enabled]
+    .reverse()
+    .find((action) => action.variant === 'primary' || action.variant == null);
+  if (primary) return primary;
+
+  // Single non-secondary action (e.g. only OK)
+  if (enabled.length === 1 && enabled[0].variant !== 'secondary') {
+    return enabled[0];
+  }
+
+  return null;
 }
 
 export function GlobalModal() {
@@ -17,11 +40,9 @@ export function GlobalModal() {
   const closeModal = useGlobalModalStore((state) => state.closeModal);
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
-  const handleOverlayClick = useCallback(() => {
-    if (!modal || modal.closeOnOverlay === false) return;
-    closeModal();
-  }, [closeModal, modal]);
+  useEscClose(visible, closeModal);
 
   const handleActionClick = useCallback(async (action: GlobalModalAction) => {
     if (action.disabled) return;
@@ -41,17 +62,29 @@ export function GlobalModal() {
     }
   }, [closeModal]);
 
-  if (!visible || !modal) return null;
+  const actions = useMemo(() => {
+    if (!modal) return [] as GlobalModalAction[];
+    if (modal.actions && modal.actions.length > 0) return modal.actions;
+    return [
+      {
+        id: 'default-ok',
+        label: t('common.gotIt'),
+        variant: 'primary' as const,
+      },
+    ];
+  }, [modal, t]);
 
-  const actions = modal.actions && modal.actions.length > 0
-    ? modal.actions
-    : [
-        {
-          id: 'default-ok',
-          label: t('globalModal.ok', '知道了'),
-          variant: 'primary' as const,
-        },
-      ];
+  const enterAction = useMemo(
+    () => (visible && modal ? resolveEnterConfirmAction(actions) : null),
+    [visible, modal, actions],
+  );
+
+  useEnterConfirm(Boolean(visible && modal && enterAction), () => {
+    if (!enterAction) return;
+    void handleActionClick(enterAction);
+  }, { dialog: dialogRef });
+
+  if (!visible || !modal) return null;
 
   const modalSizeClass = modal.width === 'lg'
     ? 'modal modal-lg'
@@ -60,10 +93,10 @@ export function GlobalModal() {
       : 'modal';
 
   return (
-    <div className="modal-overlay global-modal-overlay" onClick={handleOverlayClick}>
-      <div className={modalSizeClass} onClick={(event) => event.stopPropagation()}>
+    <div className="modal-overlay global-modal-overlay">
+      <div ref={dialogRef} className={modalSizeClass} onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
-          <h2>{modal.title || t('globalModal.title', '提示')}</h2>
+          <h2>{modal.title || t('common.notice')}</h2>
           {modal.showCloseButton !== false && (
             <button
               className="modal-close"

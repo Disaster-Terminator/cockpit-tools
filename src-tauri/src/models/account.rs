@@ -2,6 +2,10 @@ use super::{quota::QuotaData, token::TokenData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[path = "../../../crates/cockpit-core/src/models/antigravity_agy_quota.rs"]
+mod agy_quota;
+pub(crate) use agy_quota::{AgyCliDiagnostic, AgyProxySource, AgyQuotaCheck, AgyQuotaError};
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -13,10 +17,25 @@ pub struct Account {
     /// 用户备注
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// 账号 2FA Base32 秘钥（仅存储在本地账号详情文件中）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_factor_secret: Option<String>,
+    /// 账号登录密码（仅存储在本地账号详情文件中）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_password: Option<String>,
+    /// 账号绑定手机号（仅存储在本地账号详情文件中）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
+    /// 可打开的邮件查询地址（仅存储在本地账号详情文件中）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_url: Option<String>,
+    /// 辅助邮箱（仅存储在本地账号详情文件中）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_email: Option<String>,
+    /// 仅保存了邮箱/备注、尚未完成 OAuth 的待授权卡片。
+    #[serde(default)]
+    pub pending_oauth: bool,
     pub token: TokenData,
-    /// 绑定的指纹ID（必须绑定，默认为 "original"）
-    #[serde(default = "default_fingerprint_id")]
-    pub fingerprint_id: Option<String>,
     pub quota: Option<QuotaData>,
     /// Disabled accounts are ignored by the proxy token pool (e.g. revoked refresh_token -> invalid_grant).
     #[serde(default)]
@@ -34,35 +53,52 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<QuotaErrorInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_quota_check: Option<AgyQuotaCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at: Option<i64>,
     pub created_at: i64,
     pub last_used: i64,
-}
-
-fn default_fingerprint_id() -> Option<String> {
-    Some("original".to_string())
+    /// Last successful credential switch; absent for historical/imported accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_switched_at: Option<i64>,
+    /// Changes when a removed account is imported again or restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) storage_generation: Option<String>,
+    /// Legacy Antigravity exit URL (may contain credentials). Never serialized to IPC, exports or
+    /// websocket clients; only `modules::account::storage_value` writes it into the encrypted file.
+    #[serde(default, skip_serializing)]
+    pub egress_proxy_url: Option<String>,
 }
 
 impl Account {
     pub fn new(id: String, email: String, token: TokenData) -> Self {
         let now = chrono::Utc::now().timestamp();
         Self {
+        last_switched_at: None,
+            egress_proxy_url: None,
             id,
             email,
             name: None,
             tags: Vec::new(),
             notes: None,
+            two_factor_secret: None,
+            account_password: None,
+            phone_number: None,
+            mail_url: None,
+            aux_email: None,
+            pending_oauth: false,
             token,
-            fingerprint_id: Some("original".to_string()),
             quota: None,
             disabled: false,
             disabled_reason: None,
             disabled_at: None,
             protected_models: HashSet::new(),
             quota_error: None,
+            agy_quota_check: None,
             usage_updated_at: None,
             created_at: now,
             last_used: now,
+            storage_generation: Some(uuid::Uuid::new_v4().to_string()),
         }
     }
 
@@ -70,7 +106,18 @@ impl Account {
         self.last_used = chrono::Utc::now().timestamp();
     }
 
-    pub fn update_quota(&mut self, quota: QuotaData) {
+    pub fn update_quota(&mut self, mut quota: QuotaData) {
+        let is_known_tier = |tier: &String| {
+            let tier = tier.trim();
+            !tier.is_empty() && !tier.eq_ignore_ascii_case("unknown")
+        };
+        quota.subscription_tier = quota.subscription_tier.filter(is_known_tier).or_else(|| {
+            self.quota
+                .as_ref()?
+                .subscription_tier
+                .clone()
+                .filter(is_known_tier)
+        });
         self.quota = Some(quota);
     }
 
@@ -97,6 +144,10 @@ pub struct QuotaErrorInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<u16>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_url: Option<String>,
     pub timestamp: i64,
 }
 
@@ -132,26 +183,4 @@ impl Default for AccountIndex {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// 设备指纹（storage.json 中 telemetry 相关字段）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceProfile {
-    pub machine_id: String,
-    pub mac_machine_id: String,
-    pub dev_device_id: String,
-    pub sqm_id: String,
-    #[serde(default)]
-    pub service_machine_id: String,
-}
-
-/// 指纹历史版本
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceProfileVersion {
-    pub id: String,
-    pub created_at: i64,
-    pub label: String,
-    pub profile: DeviceProfile,
-    #[serde(default)]
-    pub is_current: bool,
 }

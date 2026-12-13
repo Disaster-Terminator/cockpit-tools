@@ -12,7 +12,7 @@ import {
 } from '../presentation/platformAccountPresentation';
 
 /**
- * Windsurf 多开实例内容组件（不包含 header）
+ * Windsurf 应用多开内容组件（不包含 header）
  * 用于嵌入到 WindsurfAccountsPage 中
  */
 interface WindsurfInstancesContentProps {
@@ -63,7 +63,7 @@ export function WindsurfInstancesContent({
       renderAccountQuotaPreview={renderWindsurfQuotaPreview}
       renderAccountBadge={(account) => {
         const presentation = buildWindsurfAccountPresentation(account, t);
-        return <span className={`instance-plan-badge ${presentation.planClass}`}>{presentation.planLabel}</span>;
+        return <span className={`tier-badge account-picker-plan raw-value ${presentation.planClass}`}>{presentation.planLabel}</span>;
       }}
       getAccountSearchText={(account) => {
         const presentation = buildWindsurfAccountPresentation(account, t);
@@ -74,7 +74,7 @@ export function WindsurfInstancesContent({
       unsupportedTitleKey="common.shared.instances.unsupported.title"
       unsupportedTitleDefault="暂不支持当前系统"
       unsupportedDescKey="windsurf.instances.unsupported.descPlatform"
-      unsupportedDescDefault="Windsurf 多开实例仅支持 macOS、Windows 和 Linux。"
+      unsupportedDescDefault="Devin 应用多开仅支持 macOS、Windows 和 Linux。"
     />
   );
 }

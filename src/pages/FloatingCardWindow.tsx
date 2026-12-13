@@ -1,20 +1,38 @@
-import { type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, ExternalLink, Pin, PinOff, RefreshCw, Star, Undo2, X } from 'lucide-react';
+import { useGeminiAccountStore } from '../stores/useGeminiAccountStore';
+import { presentGeminiAccount } from '../presentation/geminiAccountPresentation';
+import { refreshGeminiDesktopAccount } from '../services/geminiDesktopService';
+import './GeminiDesktopPage.css';
+import { readMissingLaunchPathApp } from '../utils/appLaunchPath';
+import { getMissingAntigravityPathTarget } from '../utils/antigravityRuntimeTarget';
+import { useCodexRelayBalanceDisabled } from '../hooks/useCodexRelayBalanceDisabled';
+import { isCodexNewApiAccount } from '../types/codex';
+import { type CSSProperties, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, ExternalLink, Pin, PinOff, RefreshCw, Star, Undo2, X, Minimize2, Maximize2, Blend } from 'lucide-react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
-import { TauriEvent, listen } from '@tauri-apps/api/event';
+import { TauriEvent, emit, listen } from '@tauri-apps/api/event';
 import { useTranslation } from 'react-i18next';
+import { dismissBootSplash } from '../utils/bootSplash';
+import { useCodexQuotaSync } from '../hooks/useCodexQuotaSync';
+import { isCodexLaunchCancelled } from '../utils/codexLaunchCancellation';
+import { formatAntigravitySwitchError } from '../utils/antigravitySwitchError';
+import { scheduleNextAntigravityQuotaReset } from '../utils/antigravityQuotaReset';
+import { formatQoderError } from '../utils/qoderErrors';
+import { ClientInitializationStatus } from '../components/ClientInitializationStatus';
 import {
   buildAntigravityAccountPresentation,
+  buildClaudeAccountPresentation,
   buildCodebuddyAccountPresentation,
   buildCodexAccountPresentation,
   buildCursorAccountPresentation,
-  buildGeminiAccountPresentation,
+  buildGrokAccountPresentation,
   buildGitHubCopilotAccountPresentation,
   buildKiroAccountPresentation,
+  buildMiniMaxCodeAccountPresentation,
   buildQoderAccountPresentation,
+  buildZcodeAccountPresentation,
+  buildT3codeAccountPresentation,
   buildTraeAccountPresentation,
   buildWindsurfAccountPresentation,
   buildWorkbuddyAccountPresentation,
@@ -22,8 +40,11 @@ import {
   UnifiedAccountPresentation,
 } from '../presentation/platformAccountPresentation';
 import { DisplayGroup, getDisplayGroups } from '../services/groupService';
+import * as traeService from '../services/traeService';
+import type { TraePlatformId } from '../services/traeService';
 import {
   getFloatingCardContext,
+  resizeCurrentFloatingCardWindow,
   hideCurrentFloatingCardWindow,
   hideFloatingCardWindow,
   saveFloatingCardPosition,
@@ -35,46 +56,68 @@ import {
   type FloatingCardInstanceContext,
 } from '../services/floatingCardService';
 import { useAccountStore } from '../stores/useAccountStore';
+import { useClaudeAccountStore } from '../stores/useClaudeAccountStore';
 import { useCodebuddyAccountStore } from '../stores/useCodebuddyAccountStore';
 import { useCodebuddyCnAccountStore } from '../stores/useCodebuddyCnAccountStore';
 import { useCodexAccountStore } from '../stores/useCodexAccountStore';
 import { useCursorAccountStore } from '../stores/useCursorAccountStore';
-import { useGeminiAccountStore } from '../stores/useGeminiAccountStore';
+import { useGrokAccountStore } from '../stores/useGrokAccountStore';
 import { useGitHubCopilotAccountStore } from '../stores/useGitHubCopilotAccountStore';
 import { useKiroAccountStore } from '../stores/useKiroAccountStore';
 import { usePlatformLayoutStore } from '../stores/usePlatformLayoutStore';
+import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
+import { applyReducedMotion } from '../utils/reducedMotion';
 import { useQoderAccountStore } from '../stores/useQoderAccountStore';
+import { useQoderCnAccountStore } from '../stores/useQoderCnAccountStore';
+import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
+import { useT3codeAccountStore } from '../stores/useT3codeAccountStore';
 import { useTraeAccountStore } from '../stores/useTraeAccountStore';
 import { useWindsurfAccountStore } from '../stores/useWindsurfAccountStore';
+import { useWorkbuddyAiAccountStore } from '../stores/useWorkbuddyAiAccountStore';
 import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
+import { useMinimaxCodeAccountStore } from '../stores/useMinimaxCodeAccountStore';
 import { useZedAccountStore } from '../stores/useZedAccountStore';
 import { useCodebuddyCnInstanceStore } from '../stores/useCodebuddyCnInstanceStore';
+import { useAntigravityLegacyInstanceStore } from '../stores/useAntigravityLegacyInstanceStore';
+import { useClaudeInstanceStore } from '../stores/useClaudeInstanceStore';
 import { useCodebuddyInstanceStore } from '../stores/useCodebuddyInstanceStore';
 import { useCodexInstanceStore } from '../stores/useCodexInstanceStore';
 import { useCursorInstanceStore } from '../stores/useCursorInstanceStore';
-import { useGeminiInstanceStore } from '../stores/useGeminiInstanceStore';
+import { useGrokInstanceStore } from '../stores/useGrokInstanceStore';
 import { useGitHubCopilotInstanceStore } from '../stores/useGitHubCopilotInstanceStore';
 import type { InstanceStoreState } from '../stores/createInstanceStore';
 import { useInstanceStore } from '../stores/useInstanceStore';
 import { useKiroInstanceStore } from '../stores/useKiroInstanceStore';
 import { useQoderInstanceStore } from '../stores/useQoderInstanceStore';
-import { useTraeInstanceStore } from '../stores/useTraeInstanceStore';
+import {
+  useTraeCnInstanceStore,
+  useTraeInstanceStore,
+  useTraeSoloCnInstanceStore,
+  useTraeSoloInstanceStore,
+} from '../stores/useTraeInstanceStore';
 import { useWindsurfInstanceStore } from '../stores/useWindsurfInstanceStore';
 import { useWorkbuddyInstanceStore } from '../stores/useWorkbuddyInstanceStore';
-import { ALL_PLATFORM_IDS, PLATFORM_PAGE_MAP, PlatformId } from '../types/platform';
+import { useMinimaxCodeInstanceStore } from '../stores/useMinimaxCodeInstanceStore';
+import { useZcodeInstanceStore } from '../stores/useZcodeInstanceStore';
+import { useT3codeInstanceStore } from '../stores/useT3codeInstanceStore';
+import { ALL_PLATFORM_IDS, isAccountPlatform, isPlatformAvailable, PLATFORM_PAGE_MAP, PlatformId } from '../types/platform';
 import type { InstanceProfile } from '../types/instance';
 import { isPrivacyModeEnabledByDefault, maskSensitiveValue } from '../utils/privacy';
 import { getPlatformLabel, renderPlatformIcon } from '../utils/platformMeta';
 import {
   getRecommendedAntigravityAccount,
+  getRecommendedClaudeAccount,
   getRecommendedCodebuddyAccount,
   getRecommendedCodebuddyCnAccount,
   getRecommendedCodexAccount,
   getRecommendedCursorAccount,
-  getRecommendedGeminiAccount,
+  getRecommendedGrokAccount,
   getRecommendedGitHubCopilotAccount,
   getRecommendedKiroAccount,
+  getRecommendedMiniMaxCodeAccount,
   getRecommendedQoderAccount,
+  getRecommendedZcodeAccount,
+  getRecommendedT3codeAccount,
   getRecommendedTraeAccount,
   getRecommendedWindsurfAccount,
   getRecommendedWorkbuddyAccount,
@@ -82,61 +125,69 @@ import {
   resolveCurrentOrMostRecentAccount,
 } from '../utils/floatingCardSelectors';
 import { changeLanguage, normalizeLanguage } from '../i18n';
+import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
+import { useFloatingCardAppearance } from '../hooks/useFloatingCardAppearance';
+import { useDurableUiSetting } from '../hooks/useDurableUiSetting';
+import { FLOATING_CARD_PLATFORM_STORAGE_KEY } from '../utils/durableUiSettings';
+import { FLOATING_CARD_WIDTH, floatingCardTargetHeight, measureFloatingCardContentHeight, nextFloatingCardOpacity } from '../utils/floatingCardAppearance';
 import {
   ACCOUNTS_CHANGED_EVENT,
+  ACTIVE_PLATFORM_FOCUS_EVENT,
   CURRENT_ACCOUNT_CHANGED_EVENT,
+  persistFloatingCardPlatform,
   type AccountSyncEventPayload,
+  type ActivePlatformFocusPayload,
 } from '../utils/accountSyncEvents';
 import './FloatingCardWindow.css';
 
 const windowInstance = getCurrentWindow();
 const FLOATING_CARD_WINDOW_LABEL = 'floating-card';
 const INSTANCE_FLOATING_CARD_WINDOW_LABEL_PREFIX = 'instance-floating-card-';
-const FLOATING_CARD_PLATFORM_STORAGE_KEY = 'agtools.floating_card.platform';
 const DEFAULT_INSTANCE_ID = '__default__';
-const FLOATING_CARD_BASE_HEIGHT = 290;
-const FLOATING_CARD_MAX_HEIGHT = 520;
 const FLOATING_CARD_NO_DRAG_SELECTOR =
-  'button, select, input, textarea, a, option, [role="button"], [data-floating-card-no-drag="true"]';
+  'button, select, input, textarea, a, option, [role="button"], [role="option"], [role="listbox"], .floating-card-platform-dropdown, [data-floating-card-no-drag="true"]';
 
 type FloatingCardGeneralConfig = {
   language: string;
   theme: string;
+  reduced_motion_enabled: boolean;
   ui_scale?: number;
   floating_card_always_on_top?: boolean;
   floating_card_confirm_on_close?: boolean;
 };
 
 type FloatingCardAccount =
+  | ReturnType<typeof useGeminiAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useCodexAccountStore.getState>['accounts'][number]
+  | ReturnType<typeof useClaudeAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useGitHubCopilotAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useWindsurfAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useKiroAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useCursorAccountStore.getState>['accounts'][number]
-  | ReturnType<typeof useGeminiAccountStore.getState>['accounts'][number]
+  | ReturnType<typeof useGrokAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useCodebuddyAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useCodebuddyCnAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useQoderAccountStore.getState>['accounts'][number]
+  | ReturnType<typeof useZcodeAccountStore.getState>['accounts'][number]
+  | ReturnType<typeof useT3codeAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useTraeAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useWorkbuddyAccountStore.getState>['accounts'][number]
+  | ReturnType<typeof useMinimaxCodeAccountStore.getState>['accounts'][number]
   | ReturnType<typeof useZedAccountStore.getState>['accounts'][number];
 
 type FloatingCardInstanceStoreApi = Pick<
   InstanceStoreState,
-  'refreshInstances' | 'updateInstance' | 'startInstance'
+  'refreshInstances' | 'updateInstance' | 'startInstance' | 'openInstanceWindow'
 >;
 
-function loadInitialPlatform(): PlatformId {
-  try {
-    const saved = localStorage.getItem(FLOATING_CARD_PLATFORM_STORAGE_KEY);
-    if (saved && ALL_PLATFORM_IDS.includes(saved as PlatformId)) {
-      return saved as PlatformId;
-    }
-  } catch {
-    // ignore storage read failures
-  }
-  return 'antigravity';
+function isTraeSuitePlatform(platformId: PlatformId): platformId is TraePlatformId {
+  return (
+    platformId === 'trae' ||
+    platformId === 'trae_solo' ||
+    platformId === 'trae_cn' ||
+    platformId === 'trae_solo_cn'
+  );
 }
 
 function resolveCurrentAccountById<T extends { id: string }>(
@@ -157,9 +208,17 @@ function resolveAppliedTheme(theme: string): 'light' | 'dark' {
 function resolveInstanceStoreApi(platformId: PlatformId): FloatingCardInstanceStoreApi | null {
   switch (platformId) {
     case 'antigravity':
+      return useAntigravityLegacyInstanceStore.getState();
+    case 'antigravity_ide':
       return useInstanceStore.getState();
     case 'codex':
       return useCodexInstanceStore.getState();
+    case 'codex_api_service':
+    case 'gemini_desktop':
+    case 'workbuddy_ai':
+      return null;
+    case 'claude_manager':
+      return useClaudeInstanceStore.getState();
     case 'github-copilot':
       return useGitHubCopilotInstanceStore.getState();
     case 'windsurf':
@@ -168,18 +227,34 @@ function resolveInstanceStoreApi(platformId: PlatformId): FloatingCardInstanceSt
       return useKiroInstanceStore.getState();
     case 'cursor':
       return useCursorInstanceStore.getState();
-    case 'gemini':
-      return useGeminiInstanceStore.getState();
+    case 'grok':
+      return useGrokInstanceStore.getState();
     case 'codebuddy':
       return useCodebuddyInstanceStore.getState();
     case 'codebuddy_cn':
       return useCodebuddyCnInstanceStore.getState();
     case 'qoder':
       return useQoderInstanceStore.getState();
+    // Multi-instance launch is not supported for the CN clients.
+    case 'qoder_cn':
+      return null;
     case 'trae':
       return useTraeInstanceStore.getState();
+    case 'trae_solo':
+      return useTraeSoloInstanceStore.getState();
+    case 'trae_cn':
+      return useTraeCnInstanceStore.getState();
+    case 'trae_solo_cn':
+      return useTraeSoloCnInstanceStore.getState();
     case 'workbuddy':
       return useWorkbuddyInstanceStore.getState();
+    case 'minimaxcode':
+      return useMinimaxCodeInstanceStore.getState();
+    case 'zcode':
+      return useZcodeInstanceStore.getState();
+    case 't3code':
+      return useT3codeInstanceStore.getState();
+    case 'orca':
     case 'zed':
       return null;
   }
@@ -190,15 +265,27 @@ function findInstanceById(instances: InstanceProfile[], instanceId: string): Ins
 }
 
 export function FloatingCardWindow() {
-  const { t } = useTranslation();
+  const relayBalanceDisabled = useCodexRelayBalanceDisabled();
+  useCodexQuotaSync();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage ?? i18n.language;
+  const { accounts: geminiAccounts, currentAccountId: geminiCurrentId, lastSuccessfulUsage: geminiUsage } = useGeminiAccountStore();
   const currentWindowLabel = windowInstance.label;
   const isPrimaryFloatingCardWindow = currentWindowLabel === FLOATING_CARD_WINDOW_LABEL;
   const isInstanceFloatingCardWindow = currentWindowLabel.startsWith(
     INSTANCE_FLOATING_CARD_WINDOW_LABEL_PREFIX,
   );
   const orderedPlatformIds = usePlatformLayoutStore((state) => state.orderedPlatformIds);
-  const { accounts: agAccounts, currentAccount: agCurrent } = useAccountStore();
+  // 与平台布局「菜单栏显示」勾选一致（trayPlatformIds）
+  const trayPlatformIds = usePlatformLayoutStore((state) => state.trayPlatformIds);
+  const remoteHiddenPlatformIds = useRemoteConfigStore((state) => state.hiddenPlatformIds);
+  const fetchRemoteConfigState = useRemoteConfigStore((state) => state.fetchState);
+  const { accounts: agAccounts, currentAccountsByTarget: agCurrentAccountsByTarget } = useAccountStore();
   const { accounts: codexAccounts, currentAccount: codexCurrent } = useCodexAccountStore();
+  const {
+    accounts: claudeAccounts,
+    currentAccountId: claudeCurrentId,
+  } = useClaudeAccountStore();
   const {
     accounts: githubCopilotAccounts,
     currentAccountId: githubCopilotCurrentId,
@@ -216,9 +303,9 @@ export function FloatingCardWindow() {
     currentAccountId: cursorCurrentId,
   } = useCursorAccountStore();
   const {
-    accounts: geminiAccounts,
-    currentAccountId: geminiCurrentId,
-  } = useGeminiAccountStore();
+    accounts: grokAccounts,
+    currentAccountId: grokCurrentId,
+  } = useGrokAccountStore();
   const {
     accounts: codebuddyAccounts,
     currentAccountId: codebuddyCurrentId,
@@ -232,6 +319,18 @@ export function FloatingCardWindow() {
     currentAccountId: qoderCurrentId,
   } = useQoderAccountStore();
   const {
+    accounts: qoderCnAccounts,
+    currentAccountId: qoderCnCurrentId,
+  } = useQoderCnAccountStore();
+  const {
+    accounts: zcodeAccounts,
+    currentAccountId: zcodeCurrentId,
+  } = useZcodeAccountStore();
+  const {
+    accounts: t3codeAccounts,
+    currentAccountId: t3codeCurrentId,
+  } = useT3codeAccountStore();
+  const {
     accounts: traeAccounts,
     currentAccountId: traeCurrentId,
   } = useTraeAccountStore();
@@ -239,14 +338,31 @@ export function FloatingCardWindow() {
     accounts: workbuddyAccounts,
     currentAccountId: workbuddyCurrentId,
   } = useWorkbuddyAccountStore();
+  const { accounts: workbuddyAiAccounts, currentAccountId: workbuddyAiCurrentId } = useWorkbuddyAiAccountStore();
+  const {
+    accounts: minimaxCodeAccounts,
+    currentAccountId: minimaxCodeCurrentId,
+  } = useMinimaxCodeAccountStore();
   const {
     accounts: zedAccounts,
     currentAccountId: zedCurrentId,
   } = useZedAccountStore();
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const appearance = useFloatingCardAppearance();
   const previousInstanceContextRef = useRef<FloatingCardInstanceContext | null>(null);
   const [displayGroups, setDisplayGroups] = useState<DisplayGroup[]>([]);
-  const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>(loadInitialPlatform);
+  const storedPlatform = useDurableUiSetting(FLOATING_CARD_PLATFORM_STORAGE_KEY) as PlatformId | null;
+  const savedPlatform = storedPlatform && ALL_PLATFORM_IDS.includes(storedPlatform) ? storedPlatform : null;
+  const [selectedPlatform, setSelectedPlatform] = useState<PlatformId>(savedPlatform ?? 'antigravity');
+  const [agQuotaResetTick, setAgQuotaResetTick] = useState(0);
+  const agResetAccounts = useMemo(
+    () => (selectedPlatform === 'antigravity' || selectedPlatform === 'antigravity_ide' ? agAccounts : []),
+    [agAccounts, selectedPlatform],
+  );
+  useEffect(
+    () => scheduleNextAntigravityQuotaReset(agResetAccounts, () => setAgQuotaResetTick((tick) => tick + 1)),
+    [agQuotaResetTick, agResetAccounts],
+  );
   const [instanceContext, setInstanceContext] = useState<FloatingCardInstanceContext | null>(null);
   const [viewedAccountIds, setViewedAccountIds] = useState<Partial<Record<PlatformId, string | null>>>({});
   const [privacyModeEnabled, setPrivacyModeEnabled] = useState<boolean>(() =>
@@ -260,32 +376,50 @@ export function FloatingCardWindow() {
   const [refreshingAccountId, setRefreshingAccountId] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [platformLoading, setPlatformLoading] = useState(false);
+  const remoteHiddenPlatformSet = useMemo(
+    () => new Set(remoteHiddenPlatformIds),
+    [remoteHiddenPlatformIds],
+  );
 
   const platformOrder = useMemo(() => {
     const seen = new Set<PlatformId>();
     const ordered: PlatformId[] = [];
+    const trayEnabled = new Set(trayPlatformIds);
 
+    // Prefer layout order, but only platforms enabled for menu bar (菜单栏显示).
     for (const platformId of orderedPlatformIds) {
       if (!ALL_PLATFORM_IDS.includes(platformId) || seen.has(platformId)) continue;
+      if (!isAccountPlatform(platformId)) continue;
+      if (remoteHiddenPlatformSet.has(platformId)) continue;
+      if (!trayEnabled.has(platformId)) continue;
       ordered.push(platformId);
       seen.add(platformId);
     }
 
-    for (const platformId of ALL_PLATFORM_IDS) {
-      if (seen.has(platformId)) continue;
+    // Keep tray-enabled platforms that are not yet in orderedPlatformIds.
+    for (const platformId of trayPlatformIds) {
+      if (!ALL_PLATFORM_IDS.includes(platformId) || seen.has(platformId)) continue;
+      if (!isAccountPlatform(platformId)) continue;
+      if (remoteHiddenPlatformSet.has(platformId)) continue;
       ordered.push(platformId);
       seen.add(platformId);
     }
 
     return ordered;
-  }, [orderedPlatformIds]);
+  }, [orderedPlatformIds, remoteHiddenPlatformSet, trayPlatformIds]);
 
   useEffect(() => {
-    if (platformOrder.includes(selectedPlatform)) {
-      return;
+    void fetchRemoteConfigState(false);
+  }, [fetchRemoteConfigState]);
+
+  useEffect(() => {
+    if (instanceContext) return;
+    if (savedPlatform && (platformOrder.length === 0 || platformOrder.includes(savedPlatform))) {
+      setSelectedPlatform(savedPlatform);
+    } else if (platformOrder.length > 0) {
+      setSelectedPlatform(current => platformOrder.includes(current) ? current : platformOrder[0]);
     }
-    setSelectedPlatform(platformOrder[0] ?? 'antigravity');
-  }, [platformOrder, selectedPlatform]);
+  }, [instanceContext, platformOrder, savedPlatform]);
 
   useEffect(() => {
     let disposed = false;
@@ -334,14 +468,15 @@ export function FloatingCardWindow() {
         };
       });
     } else if (previousContext) {
-      const restoredPlatform = loadInitialPlatform();
+      const restoredPlatform = savedPlatform && (platformOrder.length === 0 || platformOrder.includes(savedPlatform))
+        ? savedPlatform : platformOrder[0] ?? 'antigravity';
       if (selectedPlatform !== restoredPlatform) {
         setSelectedPlatform(restoredPlatform);
       }
     }
 
     previousInstanceContextRef.current = instanceContext;
-  }, [instanceContext, selectedPlatform]);
+  }, [instanceContext, platformOrder, savedPlatform, selectedPlatform]);
 
   const syncPrivacyMode = useCallback(() => {
     setPrivacyModeEnabled(isPrivacyModeEnabledByDefault());
@@ -360,20 +495,27 @@ export function FloatingCardWindow() {
             t('settings.general.floatingCardShowNowAction', '显示悬浮卡片'),
           ].join(' > ')
         : [
-            t('instances.title', '多开实例'),
+            t('instances.title', '应用多开'),
             instanceContext?.instanceName || t('instances.defaultName', '默认实例'),
           ].join(' > '),
     [instanceContext?.instanceName, isInstanceFloatingCardWindow, isPrimaryFloatingCardWindow, t],
   );
 
-  const fetchPlatformData = useCallback(async (platformId: PlatformId) => {
+  const fetchPlatformData = useCallback(async (
+    platformId: PlatformId,
+    options?: { allowEmpty?: boolean },
+  ) => {
     setPlatformLoading(true);
     try {
       switch (platformId) {
-        case 'antigravity': {
+        case 'gemini_desktop':
+          await useGeminiAccountStore.getState().fetchAccounts();
+          break;
+        case 'antigravity':
+        case 'antigravity_ide': {
           await Promise.allSettled([
             useAccountStore.getState().fetchAccounts(),
-            useAccountStore.getState().fetchCurrentAccount(),
+            useAccountStore.getState().fetchCurrentAccount(platformId),
           ]);
           const groups = await getDisplayGroups();
           setDisplayGroups(groups);
@@ -381,8 +523,20 @@ export function FloatingCardWindow() {
         }
         case 'codex':
           await Promise.allSettled([
-            useCodexAccountStore.getState().fetchAccounts(),
-            useCodexAccountStore.getState().fetchCurrentAccount(),
+            useCodexAccountStore.getState().fetchAccounts({
+              allowEmpty: options?.allowEmpty,
+            }),
+            useCodexAccountStore.getState().fetchCurrentAccount({
+              allowEmpty: options?.allowEmpty,
+            }),
+          ]);
+          break;
+        case 'codex_api_service':
+          break;
+        case 'claude_manager':
+          await Promise.allSettled([
+            useClaudeAccountStore.getState().fetchAccounts(),
+            useClaudeAccountStore.getState().fetchCurrentAccountId(),
           ]);
           break;
         case 'github-copilot':
@@ -397,8 +551,8 @@ export function FloatingCardWindow() {
         case 'cursor':
           await useCursorAccountStore.getState().fetchAccounts();
           break;
-        case 'gemini':
-          await useGeminiAccountStore.getState().fetchAccounts();
+        case 'grok':
+          await useGrokAccountStore.getState().fetchAccounts();
           break;
         case 'codebuddy':
           await useCodebuddyAccountStore.getState().fetchAccounts();
@@ -409,11 +563,29 @@ export function FloatingCardWindow() {
         case 'qoder':
           await useQoderAccountStore.getState().fetchAccounts();
           break;
+        case 'qoder_cn':
+          await useQoderCnAccountStore.getState().fetchAccounts();
+          break;
+        case 'zcode':
+          await useZcodeAccountStore.getState().fetchAccounts();
+          break;
+        case 't3code':
+          await useT3codeAccountStore.getState().fetchAccounts();
+          break;
         case 'trae':
+        case 'trae_solo':
+        case 'trae_cn':
+        case 'trae_solo_cn':
           await useTraeAccountStore.getState().fetchAccounts();
+          break;
+        case 'workbuddy_ai':
+          await useWorkbuddyAiAccountStore.getState().fetchAccounts();
           break;
         case 'workbuddy':
           await useWorkbuddyAccountStore.getState().fetchAccounts();
+          break;
+        case 'minimaxcode':
+          await useMinimaxCodeAccountStore.getState().fetchAccounts();
           break;
         case 'zed':
           await useZedAccountStore.getState().fetchAccounts();
@@ -432,6 +604,7 @@ export function FloatingCardWindow() {
     let disposed = false;
     let unlistenAccountsChanged: (() => void) | null = null;
     let unlistenCurrentAccountChanged: (() => void) | null = null;
+    let unlistenActivePlatformFocus: (() => void) | null = null;
 
     const bindAccountSyncListeners = async () => {
       unlistenAccountsChanged = await listen<AccountSyncEventPayload>(
@@ -445,7 +618,9 @@ export function FloatingCardWindow() {
           ) {
             return;
           }
-          await fetchPlatformData(payload.platformId);
+          await fetchPlatformData(payload.platformId, {
+            allowEmpty: payload.reason === 'delete',
+          });
         },
       );
 
@@ -455,11 +630,17 @@ export function FloatingCardWindow() {
           const payload = event.payload;
           if (
             !payload ||
-            payload.platformId !== selectedPlatform ||
+            !isPlatformAvailable(payload.platformId) ||
             payload.sourceWindowLabel === currentWindowLabel ||
             instanceContext
           ) {
             return;
+          }
+          // 主窗口在某平台切号/使用时，悬浮窗跟随到该平台（例如 Grok），不再锁死 antigravity
+          if (payload.platformId !== selectedPlatform) {
+            if (disposed) return;
+            setSelectedPlatform(payload.platformId);
+            persistFloatingCardPlatform(payload.platformId);
           }
           await fetchPlatformData(payload.platformId);
           if (disposed) return;
@@ -467,6 +648,23 @@ export function FloatingCardWindow() {
             ...prev,
             [payload.platformId]: payload.accountId ?? null,
           }));
+        },
+      );
+
+      unlistenActivePlatformFocus = await listen<ActivePlatformFocusPayload>(
+        ACTIVE_PLATFORM_FOCUS_EVENT,
+        (event) => {
+          const payload = event.payload;
+          if (!payload?.platformId || instanceContext) {
+            return;
+          }
+          if (payload.sourceWindowLabel === currentWindowLabel) {
+            return;
+          }
+          if (!ALL_PLATFORM_IDS.includes(payload.platformId)) {
+            return;
+          }
+          setSelectedPlatform(payload.platformId);
         },
       );
     };
@@ -477,6 +675,7 @@ export function FloatingCardWindow() {
       disposed = true;
       unlistenAccountsChanged?.();
       unlistenCurrentAccountChanged?.();
+      unlistenActivePlatformFocus?.();
     };
   }, [
     currentWindowLabel,
@@ -490,6 +689,7 @@ export function FloatingCardWindow() {
     document.documentElement.classList.add('floating-card-overlay-root');
     document.body.classList.add('floating-card-overlay-root');
     rootElement?.classList.add('floating-card-overlay-root');
+    dismissBootSplash();
 
     return () => {
       document.documentElement.classList.remove('floating-card-overlay-root');
@@ -501,6 +701,7 @@ export function FloatingCardWindow() {
   useEffect(() => {
     let disposed = false;
     let cleanupThemeWatcher: (() => void) | null = null;
+    let unlistenFocus: (() => void) | null = null;
 
     const applyTheme = (theme: string) => {
       const appliedTheme = resolveAppliedTheme(theme);
@@ -533,13 +734,16 @@ export function FloatingCardWindow() {
         if (disposed) return;
 
         await changeLanguage(normalizeLanguage(config.language));
+        cleanupThemeWatcher?.();
+        cleanupThemeWatcher = null;
         applyTheme(config.theme);
+        applyReducedMotion(config.reduced_motion_enabled);
         if (config.theme === 'system') {
           cleanupThemeWatcher = watchSystemTheme();
         }
         await getCurrentWebview().setZoom(
           typeof config.ui_scale === 'number' && Number.isFinite(config.ui_scale)
-            ? Math.min(2, Math.max(0.8, config.ui_scale))
+            ? Math.min(2, Math.max(0.3, config.ui_scale))
             : 1,
         );
         setAlwaysOnTop(Boolean(config.floating_card_always_on_top));
@@ -549,11 +753,17 @@ export function FloatingCardWindow() {
       }
     };
 
-    void loadGeneralConfig();
+    const bindGeneralConfig = async () => {
+      await loadGeneralConfig();
+      unlistenFocus = await listen(TauriEvent.WINDOW_FOCUS, loadGeneralConfig);
+    };
+
+    void bindGeneralConfig();
 
     return () => {
       disposed = true;
       cleanupThemeWatcher?.();
+      unlistenFocus?.();
     };
   }, []);
 
@@ -626,17 +836,6 @@ export function FloatingCardWindow() {
     };
   }, [confirmOnClose, isPrimaryFloatingCardWindow, t]);
 
-  useEffect(() => {
-    if (instanceContext) {
-      return;
-    }
-    try {
-      localStorage.setItem(FLOATING_CARD_PLATFORM_STORAGE_KEY, selectedPlatform);
-    } catch {
-      // ignore storage write failures
-    }
-  }, [instanceContext, selectedPlatform]);
-
   const githubCopilotCurrent = useMemo(
     () => resolveCurrentOrMostRecentAccount(githubCopilotAccounts, githubCopilotCurrentId),
     [githubCopilotAccounts, githubCopilotCurrentId],
@@ -653,9 +852,9 @@ export function FloatingCardWindow() {
     () => resolveCurrentAccountById(cursorAccounts, cursorCurrentId),
     [cursorAccounts, cursorCurrentId],
   );
-  const geminiCurrent = useMemo(
-    () => resolveCurrentAccountById(geminiAccounts, geminiCurrentId),
-    [geminiAccounts, geminiCurrentId],
+  const grokCurrent = useMemo(
+    () => resolveCurrentAccountById(grokAccounts, grokCurrentId),
+    [grokAccounts, grokCurrentId],
   );
   const codebuddyCurrent = useMemo(
     () => resolveCurrentAccountById(codebuddyAccounts, codebuddyCurrentId),
@@ -669,6 +868,18 @@ export function FloatingCardWindow() {
     () => resolveCurrentAccountById(qoderAccounts, qoderCurrentId),
     [qoderAccounts, qoderCurrentId],
   );
+  const qoderCnCurrent = useMemo(
+    () => resolveCurrentAccountById(qoderCnAccounts, qoderCnCurrentId),
+    [qoderCnAccounts, qoderCnCurrentId],
+  );
+  const zcodeCurrent = useMemo(
+    () => resolveCurrentAccountById(zcodeAccounts, zcodeCurrentId),
+    [zcodeAccounts, zcodeCurrentId],
+  );
+  const t3codeCurrent = useMemo(
+    () => resolveCurrentAccountById(t3codeAccounts, t3codeCurrentId),
+    [t3codeAccounts, t3codeCurrentId],
+  );
   const traeCurrent = useMemo(
     () => resolveCurrentAccountById(traeAccounts, traeCurrentId),
     [traeAccounts, traeCurrentId],
@@ -676,6 +887,10 @@ export function FloatingCardWindow() {
   const workbuddyCurrent = useMemo(
     () => resolveCurrentAccountById(workbuddyAccounts, workbuddyCurrentId),
     [workbuddyAccounts, workbuddyCurrentId],
+  );
+  const minimaxCodeCurrent = useMemo(
+    () => resolveCurrentAccountById(minimaxCodeAccounts, minimaxCodeCurrentId),
+    [minimaxCodeAccounts, minimaxCodeCurrentId],
   );
   const zedCurrent = useMemo(
     () => resolveCurrentAccountById(zedAccounts, zedCurrentId),
@@ -685,14 +900,30 @@ export function FloatingCardWindow() {
   const selectedState = useMemo(() => {
     switch (selectedPlatform) {
       case 'antigravity':
+      case 'antigravity_ide':
         return {
           accounts: agAccounts,
-          actualCurrentAccount: agCurrent,
+          actualCurrentAccount: agCurrentAccountsByTarget[selectedPlatform] ?? null,
         };
       case 'codex':
         return {
           accounts: codexAccounts,
           actualCurrentAccount: codexCurrent,
+        };
+      case 'codex_api_service':
+        return {
+          accounts: [],
+          actualCurrentAccount: null,
+        };
+      case 'gemini_desktop':
+        return {
+          accounts: geminiAccounts,
+          actualCurrentAccount: resolveCurrentAccountById(geminiAccounts, geminiCurrentId),
+        };
+      case 'claude_manager':
+        return {
+          accounts: claudeAccounts,
+          actualCurrentAccount: resolveCurrentAccountById(claudeAccounts, claudeCurrentId),
         };
       case 'github-copilot':
         return {
@@ -714,10 +945,10 @@ export function FloatingCardWindow() {
           accounts: cursorAccounts,
           actualCurrentAccount: cursorCurrent,
         };
-      case 'gemini':
+      case 'grok':
         return {
-          accounts: geminiAccounts,
-          actualCurrentAccount: geminiCurrent,
+          accounts: grokAccounts,
+          actualCurrentAccount: grokCurrent,
         };
       case 'codebuddy':
         return {
@@ -734,25 +965,62 @@ export function FloatingCardWindow() {
           accounts: qoderAccounts,
           actualCurrentAccount: qoderCurrent,
         };
+      case 'qoder_cn':
+        return {
+          accounts: qoderCnAccounts,
+          actualCurrentAccount: qoderCnCurrent,
+        };
       case 'trae':
+      case 'trae_solo':
+      case 'trae_cn':
+      case 'trae_solo_cn':
         return {
           accounts: traeAccounts,
           actualCurrentAccount: traeCurrent,
+        };
+      case 'workbuddy_ai':
+        return {
+          accounts: workbuddyAiAccounts,
+          actualCurrentAccount: workbuddyAiAccounts.find((account) => account.id === workbuddyAiCurrentId) ?? null,
         };
       case 'workbuddy':
         return {
           accounts: workbuddyAccounts,
           actualCurrentAccount: workbuddyCurrent,
         };
+      case 'minimaxcode':
+        return {
+          accounts: minimaxCodeAccounts,
+          actualCurrentAccount: minimaxCodeCurrent,
+        };
       case 'zed':
         return {
           accounts: zedAccounts,
           actualCurrentAccount: zedCurrent,
         };
+      case 'zcode':
+        return {
+          accounts: zcodeAccounts,
+          actualCurrentAccount: zcodeCurrent,
+        };
+      case 't3code':
+        return {
+          accounts: t3codeAccounts,
+          actualCurrentAccount: t3codeCurrent,
+        };
+      default:
+        return {
+          accounts: [],
+          actualCurrentAccount: null,
+        };
     }
   }, [
     agAccounts,
-    agCurrent,
+    agCurrentAccountsByTarget,
+    geminiAccounts,
+    geminiCurrentId,
+    claudeAccounts,
+    claudeCurrentId,
     codebuddyAccounts,
     codebuddyCnAccounts,
     codebuddyCnCurrent,
@@ -761,8 +1029,9 @@ export function FloatingCardWindow() {
     codexCurrent,
     cursorAccounts,
     cursorCurrent,
-    geminiAccounts,
-    geminiCurrent,
+
+    grokAccounts,
+    grokCurrent,
     githubCopilotAccounts,
     githubCopilotCurrent,
     kiroAccounts,
@@ -774,10 +1043,18 @@ export function FloatingCardWindow() {
     traeCurrent,
     windsurfAccounts,
     windsurfCurrent,
+    workbuddyAiAccounts,
+    workbuddyAiCurrentId,
     workbuddyAccounts,
     workbuddyCurrent,
+    minimaxCodeAccounts,
+    minimaxCodeCurrent,
     zedAccounts,
     zedCurrent,
+    zcodeAccounts,
+    zcodeCurrent,
+    t3codeAccounts,
+    t3codeCurrent,
   ]);
 
   const accounts = selectedState.accounts as FloatingCardAccount[];
@@ -794,9 +1071,14 @@ export function FloatingCardWindow() {
     const effectiveCurrentId = currentAccount?.id;
     switch (selectedPlatform) {
       case 'antigravity':
+      case 'antigravity_ide':
         return getRecommendedAntigravityAccount(agAccounts, effectiveCurrentId);
       case 'codex':
         return getRecommendedCodexAccount(codexAccounts, effectiveCurrentId);
+      case 'codex_api_service':
+        return null;
+      case 'claude_manager':
+        return getRecommendedClaudeAccount(claudeAccounts, effectiveCurrentId);
       case 'github-copilot':
         return getRecommendedGitHubCopilotAccount(githubCopilotAccounts, effectiveCurrentId);
       case 'windsurf':
@@ -805,37 +1087,58 @@ export function FloatingCardWindow() {
         return getRecommendedKiroAccount(kiroAccounts, effectiveCurrentId);
       case 'cursor':
         return getRecommendedCursorAccount(cursorAccounts, effectiveCurrentId);
-      case 'gemini':
-        return getRecommendedGeminiAccount(geminiAccounts, effectiveCurrentId);
+      case 'grok':
+        return getRecommendedGrokAccount(grokAccounts, effectiveCurrentId);
       case 'codebuddy':
         return getRecommendedCodebuddyAccount(codebuddyAccounts, effectiveCurrentId);
       case 'codebuddy_cn':
         return getRecommendedCodebuddyCnAccount(codebuddyCnAccounts, effectiveCurrentId);
       case 'qoder':
         return getRecommendedQoderAccount(qoderAccounts, effectiveCurrentId);
+      case 'qoder_cn':
+        return getRecommendedQoderAccount(qoderCnAccounts, effectiveCurrentId);
+      case 'zcode':
+        return getRecommendedZcodeAccount(zcodeAccounts, effectiveCurrentId);
+      case 't3code':
+        return getRecommendedT3codeAccount(t3codeAccounts, effectiveCurrentId);
       case 'trae':
+      case 'trae_solo':
+      case 'trae_cn':
+      case 'trae_solo_cn':
         return getRecommendedTraeAccount(traeAccounts, effectiveCurrentId);
+      case 'workbuddy_ai':
+        return getRecommendedWorkbuddyAccount(workbuddyAiAccounts, effectiveCurrentId);
       case 'workbuddy':
         return getRecommendedWorkbuddyAccount(workbuddyAccounts, effectiveCurrentId);
+      case 'minimaxcode':
+        return getRecommendedMiniMaxCodeAccount(minimaxCodeAccounts, effectiveCurrentId);
       case 'zed':
         return getRecommendedZedAccount(zedAccounts, effectiveCurrentId);
+      default:
+        return null;
     }
   }, [
     agAccounts,
+    claudeAccounts,
     codebuddyAccounts,
     codebuddyCnAccounts,
     codexAccounts,
     currentAccount?.id,
     cursorAccounts,
-    geminiAccounts,
+
+    grokAccounts,
     githubCopilotAccounts,
     kiroAccounts,
+    minimaxCodeAccounts,
     qoderAccounts,
     selectedPlatform,
     traeAccounts,
     windsurfAccounts,
+    workbuddyAiAccounts,
     workbuddyAccounts,
     zedAccounts,
+    zcodeAccounts,
+    t3codeAccounts,
   ]) as FloatingCardAccount | null;
   const viewedAccountId = viewedAccountIds[selectedPlatform] ?? null;
   const viewedAccount = useMemo(() => {
@@ -874,13 +1177,25 @@ export function FloatingCardWindow() {
     return accounts.findIndex((account) => account.id === viewedAccount.id);
   }, [accounts, viewedAccount]);
 
+  const viewedGeminiAccount = selectedPlatform === 'gemini_desktop'
+    ? geminiAccounts.find(({ id }) => id === viewedAccount?.id)
+    : undefined;
   const presentation = useMemo<UnifiedAccountPresentation | null>(() => {
     if (!viewedAccount) return null;
     switch (selectedPlatform) {
       case 'antigravity':
+      case 'antigravity_ide':
         return buildAntigravityAccountPresentation(viewedAccount as typeof agAccounts[number], displayGroups, t);
       case 'codex':
         return buildCodexAccountPresentation(viewedAccount as typeof codexAccounts[number], t);
+      case 'codex_api_service':
+        return null;
+      case 'gemini_desktop':
+        return viewedGeminiAccount
+          ? presentGeminiAccount(viewedGeminiAccount, t, locale, geminiUsage[viewedGeminiAccount.id])
+          : null;
+      case 'claude_manager':
+        return buildClaudeAccountPresentation(viewedAccount as typeof claudeAccounts[number], t);
       case 'github-copilot':
         return buildGitHubCopilotAccountPresentation(viewedAccount as typeof githubCopilotAccounts[number], t);
       case 'windsurf':
@@ -889,43 +1204,79 @@ export function FloatingCardWindow() {
         return buildKiroAccountPresentation(viewedAccount as typeof kiroAccounts[number], t);
       case 'cursor':
         return buildCursorAccountPresentation(viewedAccount as typeof cursorAccounts[number], t);
-      case 'gemini':
-        return buildGeminiAccountPresentation(viewedAccount as typeof geminiAccounts[number], t);
+      case 'grok':
+        return buildGrokAccountPresentation(viewedAccount as typeof grokAccounts[number], t);
       case 'codebuddy':
         return buildCodebuddyAccountPresentation(viewedAccount as typeof codebuddyAccounts[number], t);
       case 'codebuddy_cn':
-        return buildCodebuddyAccountPresentation(viewedAccount as typeof codebuddyCnAccounts[number], t);
+        return buildCodebuddyAccountPresentation(viewedAccount as typeof codebuddyCnAccounts[number], t, true);
       case 'qoder':
         return buildQoderAccountPresentation(viewedAccount as typeof qoderAccounts[number], t);
+      case 'qoder_cn':
+        return buildQoderAccountPresentation(viewedAccount as typeof qoderCnAccounts[number], t);
       case 'trae':
+      case 'trae_solo':
+      case 'trae_cn':
+      case 'trae_solo_cn':
         return buildTraeAccountPresentation(viewedAccount as typeof traeAccounts[number], t);
+      case 'workbuddy_ai':
       case 'workbuddy':
-        return buildWorkbuddyAccountPresentation(viewedAccount as typeof workbuddyAccounts[number], t);
+        return buildWorkbuddyAccountPresentation(viewedAccount as typeof workbuddyAccounts[number], t, true, selectedPlatform === 'workbuddy_ai');
+      case 'minimaxcode':
+        return buildMiniMaxCodeAccountPresentation(viewedAccount as typeof minimaxCodeAccounts[number], t);
       case 'zed':
         return buildZedAccountPresentation(viewedAccount as typeof zedAccounts[number], t);
+      case 'zcode':
+        return buildZcodeAccountPresentation(viewedAccount as typeof zcodeAccounts[number], t);
+      case 't3code':
+        return buildT3codeAccountPresentation(viewedAccount as typeof t3codeAccounts[number], t);
+      default:
+        return null;
     }
   }, [
     agAccounts,
+    claudeAccounts,
     codebuddyAccounts,
     codebuddyCnAccounts,
     codexAccounts,
     cursorAccounts,
     displayGroups,
-    geminiAccounts,
+    viewedGeminiAccount,
+    geminiUsage,
+    locale,
+    grokAccounts,
     githubCopilotAccounts,
     kiroAccounts,
+    minimaxCodeAccounts,
     qoderAccounts,
     selectedPlatform,
     t,
     traeAccounts,
     viewedAccount,
     windsurfAccounts,
+    workbuddyAiAccounts,
+    workbuddyAiCurrentId,
     workbuddyAccounts,
     zedAccounts,
+    zcodeAccounts,
+    t3codeAccounts,
+    agQuotaResetTick,
   ]);
 
+  const geminiSwitchUnavailable = viewedGeminiAccount && (
+    viewedGeminiAccount.pending_oauth || (!viewedGeminiAccount.has_local_snapshot && !viewedGeminiAccount.has_refresh_token)
+  );
   const isCurrentViewed = Boolean(viewedAccount?.id && viewedAccount.id === currentAccount?.id);
-  const visibleQuotaItems = presentation?.quotaItems.slice(0, 2) ?? [];
+  // Antigravity's independent windows (including weekly/Carbon) must not be
+  // truncated. WorkBuddy and CodeBuddy CN use the account page's grouped totals.
+  const hideRelayBalance = relayBalanceDisabled && selectedPlatform === 'codex' && viewedAccount != null
+    && isCodexNewApiAccount(viewedAccount as typeof codexAccounts[number]);
+  const quotaItems = hideRelayBalance ? [] : presentation?.quotaItems ?? [];
+  const visibleQuotaItems =
+    selectedPlatform === 'antigravity' || selectedPlatform === 'antigravity_ide' || selectedPlatform === 'gemini_desktop'
+      || selectedPlatform === 'workbuddy' || selectedPlatform === 'codebuddy_cn' || selectedPlatform === 'cursor'
+      ? quotaItems
+      : quotaItems.slice(0, 2);
   const accountStateLabel = viewedAccount
     ? isCurrentViewed
       ? t('floatingCard.currentAccount', '当前账号')
@@ -948,7 +1299,7 @@ export function FloatingCardWindow() {
 
   const refreshDisplayedAccount = useCallback(
     async (options?: { silent?: boolean }) => {
-      if (!viewedAccount || refreshingAccountId || switchingAccountId) return;
+      if (!viewedAccount || refreshingAccountId || switchingAccountId || hideRelayBalance) return;
 
       const silent = options?.silent === true;
       if (!silent) {
@@ -958,11 +1309,22 @@ export function FloatingCardWindow() {
 
       try {
         switch (selectedPlatform) {
+          case 'gemini_desktop':
+            try {
+              await refreshGeminiDesktopAccount(viewedAccount.id);
+            } finally {
+              await useGeminiAccountStore.getState().accountsChanged('refresh');
+            }
+            break;
           case 'antigravity':
-            await useAccountStore.getState().refreshQuota(viewedAccount.id);
+          case 'antigravity_ide':
+            await useAccountStore.getState().refreshQuota(viewedAccount.id, selectedPlatform);
             break;
           case 'codex':
             await useCodexAccountStore.getState().refreshQuota(viewedAccount.id);
+            break;
+          case 'claude_manager':
+            await useClaudeAccountStore.getState().refreshToken(viewedAccount.id);
             break;
           case 'github-copilot':
             await useGitHubCopilotAccountStore.getState().refreshToken(viewedAccount.id);
@@ -976,8 +1338,8 @@ export function FloatingCardWindow() {
           case 'cursor':
             await useCursorAccountStore.getState().refreshToken(viewedAccount.id);
             break;
-          case 'gemini':
-            await useGeminiAccountStore.getState().refreshToken(viewedAccount.id);
+          case 'grok':
+            await useGrokAccountStore.getState().refreshToken(viewedAccount.id);
             break;
           case 'codebuddy':
             await useCodebuddyAccountStore.getState().refreshToken(viewedAccount.id);
@@ -988,11 +1350,29 @@ export function FloatingCardWindow() {
           case 'qoder':
             await useQoderAccountStore.getState().refreshToken(viewedAccount.id);
             break;
+          case 'qoder_cn':
+            await useQoderCnAccountStore.getState().refreshToken(viewedAccount.id);
+            break;
+          case 'zcode':
+            await useZcodeAccountStore.getState().refreshToken(viewedAccount.id);
+            break;
+          case 't3code':
+            await useT3codeAccountStore.getState().refreshToken(viewedAccount.id);
+            break;
           case 'trae':
+          case 'trae_solo':
+          case 'trae_cn':
+          case 'trae_solo_cn':
             await useTraeAccountStore.getState().refreshToken(viewedAccount.id);
+            break;
+          case 'workbuddy_ai':
+            await useWorkbuddyAiAccountStore.getState().refreshToken(viewedAccount.id);
             break;
           case 'workbuddy':
             await useWorkbuddyAccountStore.getState().refreshToken(viewedAccount.id);
+            break;
+          case 'minimaxcode':
+            await useMinimaxCodeAccountStore.getState().refreshToken(viewedAccount.id);
             break;
           case 'zed':
             await useZedAccountStore.getState().refreshToken(viewedAccount.id);
@@ -1013,7 +1393,7 @@ export function FloatingCardWindow() {
         }
       }
     },
-    [refreshingAccountId, selectedPlatform, switchingAccountId, t, viewedAccount],
+    [hideRelayBalance, refreshingAccountId, selectedPlatform, switchingAccountId, t, viewedAccount],
   );
 
   const handleRefresh = useCallback(async () => {
@@ -1047,6 +1427,18 @@ export function FloatingCardWindow() {
         const instances = await instanceStore.refreshInstances();
         const targetInstance = findInstanceById(instances, instanceContext.instanceId);
         const wasRunning = targetInstance?.running === true;
+        if (
+          selectedPlatform === 'grok' &&
+          instanceContext.instanceId !== DEFAULT_INSTANCE_ID &&
+          wasRunning
+        ) {
+          throw new Error(
+            t(
+              'floatingCard.errors.stopInstanceBeforeSwitch',
+              '请先停止实例再切换账号',
+            ),
+          );
+        }
         await instanceStore.updateInstance({
           instanceId: instanceContext.instanceId,
           bindAccountId: viewedAccount.id,
@@ -1063,13 +1455,24 @@ export function FloatingCardWindow() {
         await showInstanceFloatingCardWindow(nextContext);
       } else {
         switch (selectedPlatform) {
+          case 'gemini_desktop': {
+            const result = await useGeminiAccountStore.getState().switchAccount(viewedAccount.id);
+            if (!result.switched) throw new Error(t('geminiDesktop.switchFailed'));
+            if (result.launch_error) setErrorText(t('geminiDesktop.switchLaunchFailed'));
+            break;
+          }
           case 'antigravity':
-            await useAccountStore.getState().switchAccount(viewedAccount.id);
-            await useAccountStore.getState().fetchCurrentAccount();
+          case 'antigravity_ide':
+            await useAccountStore.getState().switchAccount(viewedAccount.id, selectedPlatform);
+            await useAccountStore.getState().fetchCurrentAccount(selectedPlatform);
             break;
           case 'codex':
             await useCodexAccountStore.getState().switchAccount(viewedAccount.id);
             await useCodexAccountStore.getState().fetchCurrentAccount();
+            break;
+          case 'claude_manager':
+            await useClaudeAccountStore.getState().switchAccount(viewedAccount.id);
+            await useClaudeAccountStore.getState().fetchCurrentAccountId();
             break;
           case 'github-copilot':
             await useGitHubCopilotAccountStore.getState().switchAccount(viewedAccount.id);
@@ -1083,8 +1486,8 @@ export function FloatingCardWindow() {
           case 'cursor':
             await useCursorAccountStore.getState().switchAccount(viewedAccount.id);
             break;
-          case 'gemini':
-            await useGeminiAccountStore.getState().switchAccount(viewedAccount.id);
+          case 'grok':
+            await useGrokAccountStore.getState().switchAccount(viewedAccount.id);
             break;
           case 'codebuddy':
             await useCodebuddyAccountStore.getState().switchAccount(viewedAccount.id);
@@ -1095,11 +1498,32 @@ export function FloatingCardWindow() {
           case 'qoder':
             await useQoderAccountStore.getState().switchAccount(viewedAccount.id);
             break;
+          case 'qoder_cn':
+            await useQoderCnAccountStore.getState().switchAccount(viewedAccount.id);
+            break;
+          case 'zcode':
+            await useZcodeAccountStore.getState().switchAccount(viewedAccount.id);
+            break;
+          case 't3code':
+            await useT3codeAccountStore.getState().switchAccount(viewedAccount.id);
+            break;
           case 'trae':
-            await useTraeAccountStore.getState().switchAccount(viewedAccount.id);
+          case 'trae_solo':
+          case 'trae_cn':
+          case 'trae_solo_cn':
+            if (isTraeSuitePlatform(selectedPlatform)) {
+              await traeService.injectTraeAccount(viewedAccount.id, selectedPlatform);
+              await useTraeAccountStore.getState().fetchAccounts();
+            }
+            break;
+          case 'workbuddy_ai':
+            await useWorkbuddyAiAccountStore.getState().switchAccount(viewedAccount.id);
             break;
           case 'workbuddy':
             await useWorkbuddyAccountStore.getState().switchAccount(viewedAccount.id);
+            break;
+          case 'minimaxcode':
+            await useMinimaxCodeAccountStore.getState().switchAccount(viewedAccount.id);
             break;
           case 'zed':
             await useZedAccountStore.getState().switchAccount(viewedAccount.id);
@@ -1108,9 +1532,36 @@ export function FloatingCardWindow() {
       }
       selectAccount(selectedPlatform, viewedAccount.id);
     } catch (error) {
+      const rawError = String(error).replace(/^Error:\s*/, '').trim();
+      if (selectedPlatform === 'codex' && isCodexLaunchCancelled(error)) return;
+      const antigravityTarget = getMissingAntigravityPathTarget(error);
+      const missingApp = antigravityTarget ? 'antigravity' : readMissingLaunchPathApp(error);
+      if (missingApp) {
+        const runtimeTarget = selectedPlatform === 'antigravity' || selectedPlatform === 'antigravity_ide'
+          ? selectedPlatform : undefined;
+        const retry = rawError.startsWith('APP_PATH_MISSING_AFTER_SWITCH:')
+          ? { kind: 'launchOnly', runtimeTarget: antigravityTarget, instanceId: instanceContext?.instanceId }
+          : instanceContext
+            ? { kind: 'instance', instanceId: instanceContext.instanceId, runtimeTarget }
+            : { kind: 'switchAccount', accountId: viewedAccount.id, runtimeTarget };
+        await showMainWindowAndNavigate(PLATFORM_PAGE_MAP[selectedPlatform]);
+        await emit('app:path_missing', { app: missingApp, pathRuntimeTarget: antigravityTarget, retry });
+        return;
+      }
+      const displayError =
+        rawError === 'CODEX_STALE_ACCOUNT'
+          ? t('codex.authError.staleAccount', {
+              defaultValue:
+                '该账号已不在本地账号库中，账号列表已刷新。请重新导入或重新登录该 Codex 账号。',
+            })
+          : selectedPlatform === 'antigravity' || selectedPlatform === 'antigravity_ide'
+            ? formatAntigravitySwitchError(t, rawError)
+            : selectedPlatform === 'qoder' || selectedPlatform === 'qoder_cn'
+              ? formatQoderError(rawError, selectedPlatform === 'qoder_cn' ? 'cn' : 'global')
+              : rawError;
       setErrorText(
         t('floatingCard.errors.switchFailed', {
-          error: String(error),
+          error: displayError,
           defaultValue: '切换失败：{{error}}',
         }),
       );
@@ -1217,35 +1668,36 @@ export function FloatingCardWindow() {
 
   useEffect(() => {
     const shell = shellRef.current;
-    if (!shell) return;
+    if (!shell || appearance.busy) return;
 
-    let cancelled = false;
-    const frameId = window.requestAnimationFrame(() => {
-      if (cancelled) return;
-      const contentHeight = Math.max(
-        shell.scrollHeight,
-        document.documentElement.scrollHeight,
-        document.body.scrollHeight,
-      );
-      const targetHeight = Math.max(
-        FLOATING_CARD_BASE_HEIGHT,
-        Math.min(FLOATING_CARD_MAX_HEIGHT, Math.ceil(contentHeight)),
-      );
-      if (Math.abs(targetHeight - window.innerHeight) <= 2) {
-        return;
-      }
+    let frameId: number | null = null;
+    const scheduleResize = () => {
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        const targetHeight = floatingCardTargetHeight(
+          appearance.minimal, measureFloatingCardContentHeight(shell), closeConfirmOpen,
+        );
+        if (Math.abs(targetHeight - window.innerHeight) <= 2
+          && Math.abs(FLOATING_CARD_WIDTH - window.innerWidth) <= 2) return;
 
-      void windowInstance
-        .setSize(new LogicalSize(window.innerWidth, targetHeight))
-        .catch((error) => console.error('Failed to resize floating card window:', error));
-    });
+        void resizeCurrentFloatingCardWindow(targetHeight)
+          .catch((error) => console.error('Failed to resize floating card window:', error));
+      });
+    };
+    scheduleResize();
+    window.addEventListener('resize', scheduleResize);
 
     return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(frameId);
+      window.removeEventListener('resize', scheduleResize);
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
     };
   }, [
     accountIndex,
+    appearance.busy,
+    appearance.minimal,
+    appearance.error,
+    closeConfirmOpen,
     accounts.length,
     currentAccount?.id,
     errorText,
@@ -1260,7 +1712,8 @@ export function FloatingCardWindow() {
   ]);
 
   return (
-    <div className="floating-card-window">
+    <div className={`floating-card-window${appearance.minimal ? ' floating-card-window--minimal' : ''}`}
+      style={{ '--floating-card-background-opacity': appearance.backgroundOpacity } as CSSProperties}>
       <div className="floating-card-shell" ref={shellRef} onMouseDown={handleWindowDragStart}>
         <div className="floating-card-header">
           <div className="floating-card-header-main">
@@ -1269,6 +1722,18 @@ export function FloatingCardWindow() {
           </div>
 
           <div className="floating-card-header-actions">
+            <button type="button" className="floating-card-icon-button" disabled={appearance.busy}
+              onClick={() => void appearance.update({ minimal: !appearance.minimal })}
+              title={t(`settings.general.${appearance.minimal ? 'floatingCardFull' : 'floatingCardMinimal'}`)}
+              aria-label={t(`settings.general.${appearance.minimal ? 'floatingCardFull' : 'floatingCardMinimal'}`)}>
+              {appearance.minimal ? <Maximize2 size={15} /> : <Minimize2 size={15} />}
+            </button>
+            <button type="button" className="floating-card-icon-button" disabled={appearance.busy}
+              onClick={() => void appearance.update({ backgroundOpacity: nextFloatingCardOpacity(appearance.backgroundOpacity) })}
+              title={t('settings.general.floatingCardOpacityValue', { value: Math.round(appearance.backgroundOpacity * 100) })}
+              aria-label={t('settings.general.floatingCardOpacityValue', { value: Math.round(appearance.backgroundOpacity * 100) })}>
+              <Blend size={15} />
+            </button>
             <button
               className="floating-card-icon-button"
               type="button"
@@ -1290,7 +1755,18 @@ export function FloatingCardWindow() {
           </div>
         </div>
 
-        <div className="floating-card-body">
+        {appearance.minimal && <div className="floating-card-minimal-body">
+          <div className="floating-card-minimal-quotas" title={presentation ? maskAccountText(presentation.displayName) : platformLabel}>
+            {viewedAccount && visibleQuotaItems.length > 0 ? visibleQuotaItems.map((item) => (
+              <div className="floating-card-quota-top" key={item.key}>
+                <span className={`floating-card-quota-label${selectedPlatform === 'gemini_desktop' ? ' gemini-desktop-ellipsis' : ''}`} title={item.label}>{item.label}</span>
+                <span className={`floating-card-quota-value floating-card-quota-value--${item.quotaClass || 'high'}`}>{item.valueText || '--'}</span>
+              </div>
+            )) : <div className="floating-card-empty-text">{t(platformLoading ? 'common.loading' : !viewedAccount ? 'floatingCard.empty.title' : 'common.shared.quota.noData')}</div>}
+          </div>
+          {(errorText || appearance.error) && <div className="floating-card-error" role="alert">{errorText || t(appearance.error, { defaultValue: appearance.error })}</div>}
+        </div>}
+        <div className="floating-card-body floating-card-full-body">
           <div className="floating-card-hud-strip">
             <div className="floating-card-platform-slot">
               {platformLocked ? (
@@ -1302,18 +1778,22 @@ export function FloatingCardWindow() {
                   {platformLabel}
                 </div>
               ) : (
-                <select
-                  className="floating-card-platform-select"
+                <SingleSelectDropdown
+                  className="floating-card-platform-dropdown"
+                  menuMaxHeight={200}
+                  menuWidth={168}
                   value={selectedPlatform}
-                  onChange={(event) => setSelectedPlatform(event.target.value as PlatformId)}
-                  aria-label={t('floatingCard.selectPlatform', '切换平台')}
-                >
-                  {platformOrder.map((platformId) => (
-                    <option key={platformId} value={platformId}>
-                      {getPlatformLabel(platformId, t)}
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel={t('floatingCard.selectPlatform', '切换平台')}
+                  options={platformOrder.map((platformId) => ({
+                    value: platformId,
+                    label: getPlatformLabel(platformId, t),
+                  }))}
+                  onChange={(value) => {
+                    const platformId = value as PlatformId;
+                    setSelectedPlatform(platformId);
+                    persistFloatingCardPlatform(platformId);
+                  }}
+                />
               )}
             </div>
 
@@ -1358,7 +1838,10 @@ export function FloatingCardWindow() {
             <div className="floating-card-account">
               <div className="floating-card-account-head">
                 <div className="floating-card-account-title">
-                  <div className="floating-card-account-name">
+                  <div
+                    className="floating-card-account-name"
+                    title={maskAccountText(presentation.displayName)}
+                  >
                     {maskAccountText(presentation.displayName)}
                   </div>
                   {presentation.cycleText ? (
@@ -1370,7 +1853,9 @@ export function FloatingCardWindow() {
                     </div>
                   ) : null}
                 </div>
-                <span className={`floating-card-plan floating-card-plan--${presentation.planClass || 'unknown'}`}>
+                <span title={presentation.planTitle ?? presentation.planLabel} className={selectedPlatform === 'gemini_desktop'
+                  ? `tier-badge ${presentation.planClass}`
+                  : `floating-card-plan floating-card-plan--${presentation.planClass || 'unknown'}`}>
                   {presentation.planLabel || '--'}
                 </span>
               </div>
@@ -1400,7 +1885,7 @@ export function FloatingCardWindow() {
                     return (
                       <div key={item.key} className="floating-card-quota-row">
                         <div className="floating-card-quota-top">
-                          <span className="floating-card-quota-label">{item.label}</span>
+                          <span className={`floating-card-quota-label${selectedPlatform === 'gemini_desktop' ? ' gemini-desktop-ellipsis' : ''}`} title={item.label}>{item.label}</span>
                           <span className={`floating-card-quota-value floating-card-quota-value--${item.quotaClass || 'high'}`}>
                             {item.valueText || '--'}
                           </span>
@@ -1439,7 +1924,10 @@ export function FloatingCardWindow() {
             </div>
           )}
 
-          {errorText ? <div className="floating-card-error">{errorText}</div> : null}
+          <ClientInitializationStatus platform={selectedPlatform === 'github-copilot' ? 'github_copilot' : selectedPlatform}
+            targetId={instanceContext?.instanceId} />
+          {errorText ? <div className="floating-card-error" role="alert">{errorText}</div> : null}
+          {appearance.error ? <div className="floating-card-error" role="alert">{t(appearance.error, { defaultValue: appearance.error })}</div> : null}
         </div>
 
         <div className="floating-card-footer">
@@ -1471,7 +1959,7 @@ export function FloatingCardWindow() {
                 className="floating-card-button floating-card-button--primary"
                 type="button"
                 onClick={() => void handleSwitch()}
-                disabled={switchingAccountId === viewedAccount.id}
+                disabled={switchingAccountId === viewedAccount.id || geminiSwitchUnavailable}
               >
                 {switchingAccountId === viewedAccount.id ? (
                   <RefreshCw size={14} className="floating-card-spin" />
@@ -1486,7 +1974,7 @@ export function FloatingCardWindow() {
               className="floating-card-button floating-card-button--ghost floating-card-button--icon"
               type="button"
               onClick={() => void handleRefresh()}
-              disabled={!viewedAccount || Boolean(refreshingAccountId)}
+              disabled={hideRelayBalance || !viewedAccount || Boolean(refreshingAccountId) || viewedGeminiAccount?.has_refresh_token === false}
               title={t('common.refresh', '刷新')}
               aria-label={t('common.refresh', '刷新')}
             >
@@ -1510,6 +1998,7 @@ export function FloatingCardWindow() {
               <div className="floating-card-close-confirm-title">
                 {t('floatingCard.closeConfirm.title', '关闭悬浮卡片？')}
               </div>
+              <div className="floating-card-close-confirm-body">
               <div className="floating-card-close-confirm-message">
                 {t('floatingCard.closeConfirm.message', {
                   path: closeConfirmPath,
@@ -1524,6 +2013,7 @@ export function FloatingCardWindow() {
                 />
                 <span>{t('floatingCard.closeConfirm.dontAskAgain', '不再提示')}</span>
               </label>
+              </div>
               <div className="floating-card-close-confirm-actions">
                 <button
                   className="floating-card-button floating-card-button--secondary"

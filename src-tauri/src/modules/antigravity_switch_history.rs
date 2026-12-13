@@ -1,13 +1,9 @@
+use super::wakeup_history_store::{self, HistoryRow, HistoryStore};
 use crate::modules;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
-use std::sync::Mutex;
 
-const HISTORY_FILE: &str = "antigravity_switch_history.json";
+pub(crate) const HISTORY_FILE: &str = "antigravity_switch_history.json";
 const MAX_HISTORY_ITEMS: usize = 200;
-
-static HISTORY_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +11,8 @@ pub struct AntigravityAutoSwitchHitGroup {
     pub group_id: String,
     pub group_name: String,
     pub percentage: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,51 +76,62 @@ fn default_trigger_source() -> String {
     "tools.account.switch".to_string()
 }
 
-fn history_path() -> Result<PathBuf, String> {
-    let data_dir = modules::account::get_data_dir()?;
-    Ok(data_dir.join(HISTORY_FILE))
+impl HistoryRow for AntigravitySwitchHistoryItem {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
 }
 
-pub fn load_history() -> Result<Vec<AntigravitySwitchHistoryItem>, String> {
-    let path = history_path()?;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let content =
-        fs::read_to_string(&path).map_err(|e| format!("读取 Antigravity 切号记录失败: {}", e))?;
-    if content.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-
-    serde_json::from_str::<Vec<AntigravitySwitchHistoryItem>>(&content)
-        .map_err(|e| format!("解析 Antigravity 切号记录失败: {}", e))
+pub fn schedule_migration() -> Result<(), String> {
+    store()?.schedule::<AntigravitySwitchHistoryItem>();
+    Ok(())
 }
 
-fn save_history(items: &[AntigravitySwitchHistoryItem]) -> Result<(), String> {
-    let path = history_path()?;
-    let data_dir = modules::account::get_data_dir()?;
-    let temp_path = data_dir.join(format!("{}.tmp", HISTORY_FILE));
-    let content = serde_json::to_string_pretty(items)
-        .map_err(|e| format!("序列化 Antigravity 切号记录失败: {}", e))?;
-
-    fs::write(&temp_path, content).map_err(|e| format!("写入临时切号记录文件失败: {}", e))?;
-    fs::rename(temp_path, path).map_err(|e| format!("替换切号记录文件失败: {}", e))
+pub fn load_history(
+    retry: bool,
+) -> Result<wakeup_history_store::HistoryRead<AntigravitySwitchHistoryItem>, String> {
+    wakeup_history_store::read_available(store()?, retry)
 }
 
 pub fn add_history_item(item: AntigravitySwitchHistoryItem) -> Result<(), String> {
-    let _lock = HISTORY_LOCK.lock().map_err(|_| "获取切号记录锁失败")?;
-    let mut existing = load_history().unwrap_or_default();
-
-    existing.retain(|x| x.id != item.id);
-    existing.push(item);
-    existing.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    existing.truncate(MAX_HISTORY_ITEMS);
-
-    save_history(&existing)
+    store()?.replace_item(item)
 }
 
 pub fn clear_history() -> Result<(), String> {
-    let _lock = HISTORY_LOCK.lock().map_err(|_| "获取切号记录锁失败")?;
-    save_history(&[])
+    store()?.clear()
+}
+
+fn store() -> Result<HistoryStore, String> {
+    Ok(history_store_at(
+        modules::account::get_data_dir()?.join(HISTORY_FILE),
+    ))
+}
+
+pub(crate) fn history_store_at(path: std::path::PathBuf) -> HistoryStore {
+    wakeup_history_store::switches(path, "antigravity", MAX_HISTORY_ITEMS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_hit_threshold_preserves_old_rows_and_round_trips_effective_limit() {
+        let mut old: AntigravityAutoSwitchHitGroup = serde_json::from_value(serde_json::json!({
+            "groupId":"claude", "groupName":"Claude", "percentage":20
+        }))
+        .unwrap();
+        assert_eq!(old.threshold, None);
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("threshold")
+            .is_none());
+        old.threshold = Some(30);
+        let restored: AntigravityAutoSwitchHitGroup =
+            serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert_eq!(restored.threshold, Some(30));
+    }
 }

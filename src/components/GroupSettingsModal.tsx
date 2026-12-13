@@ -10,6 +10,7 @@ import {
   getGroupSettings,
   saveGroupSettings,
 } from '../services/groupService';
+import { useEscClose } from '../hooks/useEscClose';
 import {
   getModelDisplayName,
   getDefaultGroups,
@@ -39,6 +40,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   availableModels = [],
 }) => {
   const { t } = useTranslation();
+  useEscClose(isOpen, onClose);
   const [groups, setGroups] = useState<GroupData[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -192,7 +194,7 @@ export const GroupSettingsModal: React.FC<GroupSettingsModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div className="modal group-settings-modal" onClick={e => e.stopPropagation()}>
         <div className="modal-header">
           <h2>

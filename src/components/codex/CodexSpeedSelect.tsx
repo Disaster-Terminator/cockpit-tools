@@ -1,3 +1,4 @@
+import { containsWithScrollbar } from '../../utils/scrollbarContainment';
 import {
   useCallback,
   useEffect,
@@ -31,12 +32,25 @@ interface CodexSpeedSelectProps {
 }
 
 const SPEED_MENU_WIDTH = 206;
-const SPEED_MENU_HEIGHT = 122;
+const SPEED_MENU_HEIGHT = 166;
 const SPEED_MENU_COMPACT_WIDTH = 180;
-const SPEED_MENU_COMPACT_HEIGHT = 104;
+const SPEED_MENU_COMPACT_HEIGHT = 150;
 const SPEED_MENU_GAP = 5;
 const SPEED_MENU_MARGIN = 8;
 const SPEED_MENU_Z_INDEX = 10030;
+
+/// 三档速度的文案键与兜底文案，供选择器与账号总览共用。
+export const CODEX_SPEED_DESCRIPTION: Record<
+  CodexAppSpeed,
+  { key: string; fallback: string }
+> = {
+  standard: {
+    key: "codex.speed.standardDesc",
+    fallback: "默认速度，常规用量",
+  },
+  fast: { key: "codex.speed.fastDesc", fallback: "加速，用量／费用更高" },
+  ultrafast: { key: "codex.speed.ultrafastDesc", fallback: "最快档，用量／费用最高" },
+};
 
 function resolveSpeedMenuPosition(
   trigger: HTMLElement | null,
@@ -107,7 +121,12 @@ export function CodexSpeedSelect({
       {
         value: "fast" as CodexAppSpeed,
         label: t("codex.speed.fast", "快速"),
-        desc: t("codex.speed.fastDesc", "1.5 倍速，用量增加"),
+        desc: t("codex.speed.fastDesc", "加速，用量／费用更高"),
+      },
+      {
+        value: "ultrafast" as CodexAppSpeed,
+        label: t("codex.speed.ultrafast", "超高速"),
+        desc: t("codex.speed.ultrafastDesc", "最快档，用量／费用最高"),
       },
     ],
     [t],
@@ -128,7 +147,7 @@ export function CodexSpeedSelect({
 
     const handlePointerDown = (event: MouseEvent) => {
       const target = event.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
+      if (containsWithScrollbar(triggerRef.current, target) || containsWithScrollbar(menuRef.current, target)) {
         return;
       }
       setOpen(false);
@@ -139,11 +158,15 @@ export function CodexSpeedSelect({
       }
     };
 
-    document.addEventListener("mousedown", handlePointerDown);
+    // 延迟绑定，避免与打开触发器的同一次点击立刻关闭
+    const timer = window.setTimeout(() => {
+      document.addEventListener("mousedown", handlePointerDown);
+    }, 0);
     document.addEventListener("keydown", handleKeyDown);
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
     return () => {
+      window.clearTimeout(timer);
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("resize", updatePosition);
@@ -159,7 +182,7 @@ export function CodexSpeedSelect({
 
   const handleSelect = (nextSpeed: CodexAppSpeed) => {
     setOpen(false);
-    if (nextSpeed === speed || disabled || busy) return;
+    if (disabled || busy) return;
     void onChange(nextSpeed);
   };
 
@@ -179,7 +202,7 @@ export function CodexSpeedSelect({
         title={selectedTitle}
         aria-label={ariaLabel || t("codex.speed.title", "速度")}
       >
-        {speed === "fast" && <Zap size={12} />}
+        {speed !== "standard" && <Zap size={12} />}
         <span>{selected.label}</span>
         {!compact && <ChevronDown size={12} className="codex-speed-caret" />}
       </button>

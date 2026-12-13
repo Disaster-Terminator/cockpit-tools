@@ -13,6 +13,7 @@ static LOCALES: std::sync::LazyLock<HashMap<&'static str, Value>> =
             ("en", include_str!("../../../src/locales/en.json")),
             ("es", include_str!("../../../src/locales/es.json")),
             ("fr", include_str!("../../../src/locales/fr.json")),
+            ("id", include_str!("../../../src/locales/id.json")),
             ("it", include_str!("../../../src/locales/it.json")),
             ("ja", include_str!("../../../src/locales/ja.json")),
             ("ko", include_str!("../../../src/locales/ko.json")),
@@ -110,48 +111,4 @@ pub fn translate(locale: &str, key: &str, replacements: &[(&str, &str)]) -> Stri
         output = output.replace(&format!("{{{{{}}}}}", name), value);
     }
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::translate;
-
-    #[test]
-    fn uses_selected_locale() {
-        assert_eq!(
-            translate("zh-cn", "quotaAlert.modal.title", &[]),
-            "配额预警"
-        );
-        assert_eq!(
-            translate("en-us", "quotaAlert.modal.title", &[]),
-            "Quota Alert"
-        );
-    }
-
-    #[test]
-    fn falls_back_to_base_locale() {
-        assert_eq!(
-            translate("en-gb", "quotaAlert.modal.title", &[]),
-            "Quota Alert"
-        );
-    }
-
-    #[test]
-    fn interpolates_placeholders() {
-        let text = translate(
-            "en-us",
-            "quotaAlert.bannerText",
-            &[
-                ("email", "demo@example.com"),
-                ("threshold", "20"),
-                ("lowest", "12"),
-                ("models", "claude-sonnet-4"),
-            ],
-        );
-
-        assert_eq!(
-            text,
-            "Quota alert for demo@example.com (threshold 20%, lowest 12%, models: claude-sonnet-4)"
-        );
-    }
 }

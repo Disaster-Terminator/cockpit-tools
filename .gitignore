@@ -13,6 +13,7 @@ dist
 dist-ssr
 *.local
 .gemini
+.codegraph/
 # Editor directories and files
 .vscode/*
 .planning
@@ -25,8 +26,6 @@ dist-ssr
 *.sln
 *.sw?
 
-# Local AI instructions
-AGENTS.md
 
 locale-check-report.md
 
@@ -36,6 +35,10 @@ docs/plugin-architecture-design.md
 # Runtime caches
 src-tauri/arms_cache/
 arms.biz.trace.*
+sidecars/sing-box/bin/
+sidecars/cockpit-cliproxy/bin/
+src-tauri/resources/electron/*
+!src-tauri/resources/electron/.gitkeep
 
 # Swift native menu build artifacts
 src-tauri/native/macos-native-menu/.build/
@@ -46,3 +49,6 @@ target/
 **/*.rs.bk
 docs/plugin-architecture-proposal.md
 .aitasks
+.qoder/
+
+sidecars/mihomo/bin/

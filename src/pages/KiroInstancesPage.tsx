@@ -12,7 +12,7 @@ import {
 } from '../presentation/platformAccountPresentation';
 
 /**
- * Kiro 多开实例内容组件（不包含 header）
+ * Kiro 应用多开内容组件（不包含 header）
  * 用于嵌入到 KiroAccountsPage 中
  */
 interface KiroInstancesContentProps {
@@ -63,7 +63,7 @@ export function KiroInstancesContent({
       renderAccountQuotaPreview={renderKiroQuotaPreview}
       renderAccountBadge={(account) => {
         const presentation = buildKiroAccountPresentation(account, t);
-        return <span className={`instance-plan-badge ${presentation.planClass}`}>{presentation.planLabel}</span>;
+        return <span className={`tier-badge account-picker-plan ${presentation.planClass}`}>{presentation.planLabel}</span>;
       }}
       getAccountSearchText={(account) => {
         const presentation = buildKiroAccountPresentation(account, t);
@@ -74,7 +74,7 @@ export function KiroInstancesContent({
       unsupportedTitleKey="common.shared.instances.unsupported.title"
       unsupportedTitleDefault="暂不支持当前系统"
       unsupportedDescKey="kiro.instances.unsupported.descPlatform"
-      unsupportedDescDefault="Kiro 多开实例仅支持 macOS、Windows 和 Linux。"
+      unsupportedDescDefault="Kiro 应用多开仅支持 macOS、Windows 和 Linux。"
     />
   );
 }

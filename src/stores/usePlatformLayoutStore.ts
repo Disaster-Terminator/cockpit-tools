@@ -1,26 +1,44 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
-import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { ALL_PLATFORM_IDS, isMenuVisiblePlatform, MENU_VISIBLE_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { persistPlatformLayout, readPlatformLayout } from '../utils/uiPreferences';
 
-const PLATFORM_LAYOUT_STORAGE_KEY = 'agtools.platform_layout.v1';
 const LEGACY_TRAY_CORE_IDS: PlatformId[] = ['antigravity', 'codex', 'github-copilot', 'windsurf'];
 const TRAY_MIGRATED_PLATFORM_IDS: PlatformId[] = [
+  'antigravity_ide',
+  'claude_manager',
   'zed',
   'kiro',
   'cursor',
-  'gemini',
+  'grok',
   'codebuddy',
   'codebuddy_cn',
   'qoder',
+  'qoder_cn',
+  'zcode',
+  't3code',
+  'orca',
   'trae',
+  'trae_solo',
+  'trae_cn',
+  'trae_solo_cn',
   'workbuddy',
+  'workbuddy_ai',
+  'minimaxcode',
 ];
 const DEFAULT_CODEBUDDY_GROUP_ID = 'codebuddy-suite';
+const DEFAULT_ANTIGRAVITY_GROUP_ID = 'antigravity-suite';
+const DEFAULT_TRAE_GROUP_ID = 'trae-suite';
+const DEFAULT_CODEX_GROUP_ID = 'codex-suite';
+const TRAE_SUITE_PLATFORM_IDS: PlatformId[] = ['trae', 'trae_solo', 'trae_cn', 'trae_solo_cn'];
+const CODEX_SUITE_PLATFORM_IDS: PlatformId[] = ['codex', 'codex_api_service'];
 
 const PLATFORM_ENTRY_PREFIX = 'platform:';
 const GROUP_ENTRY_PREFIX = 'group:';
+export const API_RELAY_LAYOUT_ENTRY_ID = 'feature:api-relay' as const;
 
 export type PlatformLayoutEntryId = `platform:${PlatformId}` | `group:${string}`;
+export type ApiRelayLayoutEntryId = typeof API_RELAY_LAYOUT_ENTRY_ID;
 export type PlatformGroupIconKind = 'platform' | 'custom';
 
 export interface PlatformLayoutGroupChildConfig {
@@ -45,6 +63,7 @@ export interface PlatformLayoutGroup {
 type PersistedPlatformLayout = {
   orderedPlatformIds?: PlatformId[];
   hiddenPlatformIds?: PlatformId[];
+  disabledPlatformIds?: PlatformId[];
   sidebarPlatformIds?: PlatformId[];
   trayPlatformIds?: PlatformId[];
   traySortMode?: 'auto' | 'manual';
@@ -52,11 +71,20 @@ type PersistedPlatformLayout = {
   orderedEntryIds?: PlatformLayoutEntryId[];
   hiddenEntryIds?: PlatformLayoutEntryId[];
   sidebarEntryIds?: PlatformLayoutEntryId[];
+  antigravityGroupFirstMigrated?: boolean;
+  traeSuiteDefaultGroupRestored?: boolean;
+  codexApiServiceSuiteMigrated?: boolean;
+  independentPlatformsMigrated?: boolean;
+  codexApiServiceDefaultGrouped?: boolean;
+  apiRelaySidebarVisible?: boolean;
+  apiRelayDashboardVisible?: boolean;
+  apiRelayEntryOrder?: number;
 };
 
 interface PlatformLayoutState {
   orderedPlatformIds: PlatformId[];
   hiddenPlatformIds: PlatformId[];
+  disabledPlatformIds: PlatformId[];
   sidebarPlatformIds: PlatformId[];
   trayPlatformIds: PlatformId[];
   traySortMode: 'auto' | 'manual';
@@ -65,20 +93,34 @@ interface PlatformLayoutState {
   orderedEntryIds: PlatformLayoutEntryId[];
   hiddenEntryIds: PlatformLayoutEntryId[];
   sidebarEntryIds: PlatformLayoutEntryId[];
+  antigravityGroupFirstMigrated: boolean;
+  traeSuiteDefaultGroupRestored: boolean;
+  codexApiServiceSuiteMigrated: boolean;
+  independentPlatformsMigrated: boolean;
+  codexApiServiceDefaultGrouped: boolean;
+  apiRelaySidebarVisible: boolean;
+  apiRelayDashboardVisible: boolean;
+  apiRelayEntryOrder: number;
 
   movePlatform: (fromIndex: number, toIndex: number) => void;
   toggleHiddenPlatform: (id: PlatformId) => void;
   setHiddenPlatform: (id: PlatformId, hidden: boolean) => void;
+  toggleDisabledPlatform: (id: PlatformId) => void;
+  setDisabledPlatform: (id: PlatformId, disabled: boolean) => void;
   toggleSidebarPlatform: (id: PlatformId) => void;
   setSidebarPlatform: (id: PlatformId, enabled: boolean) => void;
 
   moveEntry: (fromIndex: number, toIndex: number) => void;
+  setLayoutEntryOrder: (entryIds: PlatformLayoutEntryId[], apiRelayEntryOrder: number) => void;
   reorderGroupPlatforms: (groupId: string, fromIndex: number, toIndex: number) => void;
   toggleHiddenEntry: (id: PlatformLayoutEntryId) => void;
   setHiddenEntry: (id: PlatformLayoutEntryId, hidden: boolean) => void;
   toggleSidebarEntry: (id: PlatformLayoutEntryId) => void;
   setSidebarEntry: (id: PlatformLayoutEntryId, enabled: boolean) => void;
   syncSidebarEntriesFromDashboard: () => void;
+  setApiRelaySidebarVisible: (visible: boolean) => void;
+  setApiRelayDashboardVisible: (visible: boolean) => void;
+  setApiRelayEntryOrder: (order: number) => void;
 
   upsertPlatformGroup: (group: PlatformLayoutGroup) => void;
   removePlatformGroup: (groupId: string) => void;
@@ -92,6 +134,7 @@ interface PlatformLayoutState {
 interface NormalizedLayoutStateData {
   orderedPlatformIds: PlatformId[];
   hiddenPlatformIds: PlatformId[];
+  disabledPlatformIds: PlatformId[];
   sidebarPlatformIds: PlatformId[];
   trayPlatformIds: PlatformId[];
   traySortMode: 'auto' | 'manual';
@@ -99,9 +142,17 @@ interface NormalizedLayoutStateData {
   orderedEntryIds: PlatformLayoutEntryId[];
   hiddenEntryIds: PlatformLayoutEntryId[];
   sidebarEntryIds: PlatformLayoutEntryId[];
+  antigravityGroupFirstMigrated: boolean;
+  traeSuiteDefaultGroupRestored: boolean;
+  codexApiServiceSuiteMigrated: boolean;
+  independentPlatformsMigrated: boolean;
+  codexApiServiceDefaultGrouped: boolean;
+  apiRelaySidebarVisible: boolean;
+  apiRelayDashboardVisible: boolean;
+  apiRelayEntryOrder: number;
 }
 
-let trayLayoutSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let trayLayoutSyncTimer: number | null = null;
 
 export function makePlatformEntryId(platformId: PlatformId): PlatformLayoutEntryId {
   return `${PLATFORM_ENTRY_PREFIX}${platformId}` as PlatformLayoutEntryId;
@@ -109,6 +160,14 @@ export function makePlatformEntryId(platformId: PlatformId): PlatformLayoutEntry
 
 export function makeGroupEntryId(groupId: string): PlatformLayoutEntryId {
   return `${GROUP_ENTRY_PREFIX}${groupId}` as PlatformLayoutEntryId;
+}
+
+/**
+ * 平台是否在「平台布局」中被禁用（隐藏即禁用）。
+ * 后台自动活动统一用这个入口判断是否跳过某平台，避免各处重复读取 store。
+ */
+export function isPlatformDisabled(platformId: string): boolean {
+  return (usePlatformLayoutStore.getState().disabledPlatformIds as readonly string[]).includes(platformId);
 }
 
 export function parsePlatformEntryId(entryId: string): PlatformId | null {
@@ -191,6 +250,7 @@ export function resolveEntryIdForPlatform(
   platformId: PlatformId,
   groups: PlatformLayoutGroup[],
 ): PlatformLayoutEntryId {
+  if (platformId === 'antigravity_ide') platformId = 'antigravity';
   const group = findGroupByPlatform(groups, platformId);
   if (group) {
     return makeGroupEntryId(group.id);
@@ -233,8 +293,49 @@ export function resolveEntryPlatformIds(
   return group ? [...group.platformIds] : [];
 }
 
-function defaultPlatformGroups(): PlatformLayoutGroup[] {
+function createDefaultTraeSuiteGroup(): PlatformLayoutGroup {
+  return {
+    id: DEFAULT_TRAE_GROUP_ID,
+    name: 'Trae',
+    platformIds: TRAE_SUITE_PLATFORM_IDS,
+    defaultPlatformId: 'trae',
+    iconKind: 'platform',
+    iconPlatformId: 'trae',
+    childConfigs: [
+      { platformId: 'trae', name: 'Trae' },
+      { platformId: 'trae_solo', name: 'TraeWork' },
+      { platformId: 'trae_cn', name: 'Trae CN' },
+      { platformId: 'trae_solo_cn', name: 'TraeWork CN' },
+    ],
+  };
+}
+
+function createDefaultCodexSuiteGroup(): PlatformLayoutGroup {
+  return {
+    id: DEFAULT_CODEX_GROUP_ID,
+    name: 'Codex',
+    platformIds: CODEX_SUITE_PLATFORM_IDS,
+    defaultPlatformId: 'codex',
+    iconKind: 'platform',
+    iconPlatformId: 'codex',
+  };
+}
+
+function legacyDefaultPlatformGroups(): PlatformLayoutGroup[] {
   return [
+    {
+      id: DEFAULT_ANTIGRAVITY_GROUP_ID,
+      name: 'Antigravity',
+      platformIds: ['antigravity', 'antigravity_ide'],
+      defaultPlatformId: 'antigravity_ide',
+      iconKind: 'platform',
+      iconPlatformId: 'antigravity_ide',
+      childConfigs: [
+        { platformId: 'antigravity', name: 'Antigravity' },
+        { platformId: 'antigravity_ide', name: 'Antigravity IDE' },
+      ],
+    },
+    createDefaultCodexSuiteGroup(),
     {
       id: DEFAULT_CODEBUDDY_GROUP_ID,
       name: 'CodeBuddy',
@@ -243,7 +344,169 @@ function defaultPlatformGroups(): PlatformLayoutGroup[] {
       iconKind: 'platform',
       iconPlatformId: 'codebuddy',
     },
+    createDefaultTraeSuiteGroup(),
   ];
+}
+
+function defaultPlatformGroups(): PlatformLayoutGroup[] {
+  return [createDefaultCodexSuiteGroup()];
+}
+
+// Only retire untouched generated groups. Renamed groups, custom icons, changed
+// membership/defaults and later explicit grouping remain user-owned.
+function isAutomaticPlatformGroup(group: PlatformLayoutGroup): boolean {
+  const preset = legacyDefaultPlatformGroups().find((item) => item.id === group.id);
+  const platformId = group.platformIds[0];
+  // Older upgrades expanded generated singleton groups without changing IDs.
+  const expandedSingletonIds: Partial<Record<PlatformId, PlatformId[]>> = {
+    antigravity: ['antigravity', 'antigravity_ide'],
+    codex: ['codex', 'codex_api_service'],
+  };
+  const singletonIds = group.id === `platform-${platformId}`
+    ? group.platformIds.length === 1 ? [platformId] : expandedSingletonIds[platformId]
+    : undefined;
+  const expected = preset ?? (singletonIds ? {
+        id: group.id,
+        name: normalizeGroupName(undefined, platformId),
+        platformIds: singletonIds,
+        defaultPlatformId: platformId,
+        iconKind: 'platform' as const,
+        iconPlatformId: platformId,
+      } : null);
+  if (!expected || group.name !== expected.name
+    || group.defaultPlatformId !== expected.defaultPlatformId
+    || group.iconKind !== 'platform' || group.iconPlatformId !== expected.iconPlatformId
+    || group.platformIds.length !== expected.platformIds.length
+    || group.platformIds.some((id, index) => id !== expected.platformIds[index])) {
+    return false;
+  }
+  return (group.childConfigs ?? []).every((child) =>
+    child.iconKind !== 'custom' && !child.iconCustomDataUrl
+    && (!child.iconPlatformId || child.iconPlatformId === child.platformId)
+    && (!child.name || child.name === normalizeGroupName(undefined, child.platformId)));
+}
+
+function migrateAutomaticPlatformGroups(raw: PersistedPlatformLayout): PersistedPlatformLayout {
+  const groups = normalizePlatformGroups(raw.platformGroups, false);
+  const removed = new Map((raw.independentPlatformsMigrated === true ? [] : groups.filter((group) =>
+    isAutomaticPlatformGroup(group)
+    && !CODEX_SUITE_PLATFORM_IDS.every((id) => group.platformIds.includes(id))))
+    .map((group) => [makeGroupEntryId(group.id), group.platformIds.map(makePlatformEntryId)]));
+  const expand = (entries: PlatformLayoutEntryId[] | undefined) => Array.isArray(entries)
+    ? entries.flatMap((entry) => removed.get(entry) ?? [entry]) : undefined;
+  const oldRelayPosition = raw.apiRelayEntryOrder;
+  const apiRelayEntryOrder = typeof oldRelayPosition === 'number'
+    && Number.isFinite(oldRelayPosition) && Array.isArray(raw.orderedEntryIds)
+    ? expand(raw.orderedEntryIds.slice(0, Math.max(0, Math.trunc(oldRelayPosition))))!.length
+    : oldRelayPosition;
+  return restoreDefaultCodexGroup({
+    ...raw,
+    platformGroups: raw.platformGroups === undefined ? undefined
+      : groups.filter((group) => !removed.has(makeGroupEntryId(group.id))),
+    orderedEntryIds: expand(raw.orderedEntryIds),
+    hiddenEntryIds: expand(raw.hiddenEntryIds),
+    sidebarEntryIds: expand(raw.sidebarEntryIds),
+    apiRelayEntryOrder,
+    independentPlatformsMigrated: true,
+  });
+}
+
+function mergeAntigravityLayoutEntries(raw: PersistedPlatformLayout): PersistedPlatformLayout {
+  const groups = normalizePlatformGroups(raw.platformGroups, false);
+  const appGroup = findGroupByPlatform(groups, 'antigravity');
+  const ideGroup = findGroupByPlatform(groups, 'antigravity_ide');
+  const appEntry = appGroup ? makeGroupEntryId(appGroup.id) : makePlatformEntryId('antigravity');
+  const ideEntry = ideGroup
+    ? makeGroupEntryId(ideGroup.id)
+    : makePlatformEntryId('antigravity_ide');
+  const removedIdeGroup = ideGroup && appGroup && ideGroup !== appGroup && ideGroup.platformIds.length === 1;
+  const targetEntry = appGroup ? appEntry : ideGroup ? ideEntry : appEntry;
+  const appPlatformEntry = makePlatformEntryId('antigravity');
+  const idePlatformEntry = makePlatformEntryId('antigravity_ide');
+  const remap = (entries?: PlatformLayoutEntryId[]) => Array.isArray(entries)
+    ? [...new Set(entries.map((entry) =>
+      entry === appPlatformEntry
+        || entry === idePlatformEntry || (removedIdeGroup && entry === ideEntry)
+        ? targetEntry : entry,
+    ))]
+    : undefined;
+  const remapLegacy = (ids?: PlatformId[]) => Array.isArray(ids)
+    ? [...new Set(ids.map((id) => id === 'antigravity_ide' ? 'antigravity' : id))]
+    : undefined;
+
+  return {
+    ...raw,
+    platformGroups: raw.platformGroups === undefined ? undefined : groups.flatMap((group) => {
+      if (group !== ideGroup) return [group];
+      const replaceIde = !appGroup;
+      const platformIds = group.platformIds.flatMap((id): PlatformId[] =>
+        id !== 'antigravity_ide' ? [id] : replaceIde ? ['antigravity'] : [],
+      );
+      if (platformIds.length === 0) return [];
+      return [{
+        ...group,
+        platformIds,
+        defaultPlatformId: group.defaultPlatformId === 'antigravity_ide'
+          ? (platformIds.includes('antigravity') ? 'antigravity' : platformIds[0])
+          : group.defaultPlatformId,
+        iconPlatformId: group.iconPlatformId === 'antigravity_ide'
+          ? (platformIds.includes('antigravity') ? 'antigravity' : platformIds[0])
+          : group.iconPlatformId,
+        childConfigs: group.childConfigs?.flatMap((child) => child.platformId !== 'antigravity_ide'
+          ? [child]
+          : replaceIde ? [{
+            ...child,
+            platformId: 'antigravity' as const,
+            iconPlatformId: child.iconPlatformId === 'antigravity_ide' ? 'antigravity' as const : child.iconPlatformId,
+          }] : []),
+      }];
+    }),
+    orderedPlatformIds: remapLegacy(raw.orderedPlatformIds),
+    orderedEntryIds: remap(raw.orderedEntryIds),
+    hiddenEntryIds: remap(raw.hiddenEntryIds),
+    sidebarEntryIds: Array.isArray(raw.sidebarEntryIds)
+      ? [...new Set(raw.sidebarEntryIds.map((entry) =>
+        entry === idePlatformEntry || (removedIdeGroup && entry === ideEntry) ? targetEntry : entry,
+      ))]
+      : undefined,
+    hiddenPlatformIds: remapLegacy(raw.hiddenPlatformIds),
+    sidebarPlatformIds: remapLegacy(raw.sidebarPlatformIds),
+    apiRelayEntryOrder: typeof raw.apiRelayEntryOrder === 'number' && Array.isArray(raw.orderedEntryIds)
+      ? remap(raw.orderedEntryIds.slice(0, Math.max(0, raw.apiRelayEntryOrder)))?.length
+      : raw.apiRelayEntryOrder,
+  };
+}
+
+function restoreDefaultCodexGroup(raw: PersistedPlatformLayout): PersistedPlatformLayout {
+  if (raw.codexApiServiceDefaultGrouped === true) return raw;
+  const groups = raw.platformGroups ?? [];
+  // Do not move either entry out of a user-created group. A later explicit
+  // separation is also retained once this default has been applied.
+  if (groups.some((group) => group.platformIds.some((id) => CODEX_SUITE_PLATFORM_IDS.includes(id)))) {
+    return { ...raw, codexApiServiceDefaultGrouped: true };
+  }
+  const group = createDefaultCodexSuiteGroup();
+  const existingIds = new Set(groups.map((item) => item.id));
+  let suffix = 1;
+  while (existingIds.has(group.id)) group.id = `${DEFAULT_CODEX_GROUP_ID}-${suffix++}`;
+  const entryId = makeGroupEntryId(group.id);
+  const regroup = (entries: PlatformLayoutEntryId[] | undefined) => Array.isArray(entries)
+    ? [...new Set(entries.map((entry) =>
+      entry === makePlatformEntryId('codex') || entry === makePlatformEntryId('codex_api_service')
+        ? entryId : entry))] : undefined;
+  const oldRelayPosition = raw.apiRelayEntryOrder;
+  return {
+    ...raw,
+    platformGroups: [...groups, group],
+    orderedEntryIds: regroup(raw.orderedEntryIds),
+    hiddenEntryIds: regroup(raw.hiddenEntryIds),
+    sidebarEntryIds: regroup(raw.sidebarEntryIds),
+    apiRelayEntryOrder: typeof oldRelayPosition === 'number' && Number.isFinite(oldRelayPosition)
+      && Array.isArray(raw.orderedEntryIds)
+      ? regroup(raw.orderedEntryIds.slice(0, Math.max(0, Math.trunc(oldRelayPosition))))!.length
+      : oldRelayPosition,
+    codexApiServiceDefaultGrouped: true,
+  };
 }
 
 function sanitizePlatformIds(list: unknown): PlatformId[] {
@@ -252,8 +515,8 @@ function sanitizePlatformIds(list: unknown): PlatformId[] {
   const result: PlatformId[] = [];
   for (const item of list) {
     if (typeof item !== 'string') continue;
-    if (!ALL_PLATFORM_IDS.includes(item as PlatformId)) continue;
     const id = item as PlatformId;
+    if (!ALL_PLATFORM_IDS.includes(id)) continue;
     if (seen.has(id)) continue;
     seen.add(id);
     result.push(id);
@@ -271,13 +534,27 @@ function normalizeOrder(order: PlatformId[]): PlatformId[] {
   return next;
 }
 
+function defaultPlatformOrder(): PlatformId[] {
+  return [...ALL_PLATFORM_IDS];
+}
+
+function defaultSidebarEntryIds(
+  groups: PlatformLayoutGroup[],
+  orderedEntryIds = buildEntryOrderFromPlatformOrder(defaultPlatformOrder(), groups),
+): PlatformLayoutEntryId[] {
+  return orderedEntryIds.slice(0, 5);
+}
+
+function defaultSidebarPlatformIds(): PlatformId[] {
+  return ['claude_manager', 'codex', 'antigravity', 'zed', 'github-copilot'];
+}
+
 function normalizeHidden(hidden: PlatformId[]): PlatformId[] {
   return sanitizePlatformIds(hidden);
 }
 
 function normalizeSidebar(sidebar: PlatformId[], hidden: PlatformId[]): PlatformId[] {
-  const normalized = sanitizePlatformIds(sidebar).filter((id) => !hidden.includes(id));
-  return normalized;
+  return sanitizePlatformIds(sidebar).filter((id) => !hidden.includes(id));
 }
 
 function normalizeTray(
@@ -308,6 +585,14 @@ function normalizeTraySortMode(mode: unknown): 'auto' | 'manual' {
   return mode === 'manual' ? 'manual' : 'auto';
 }
 
+function normalizeApiRelayEntryOrder(order: unknown, entryCount: number): number {
+  const raw = typeof order === 'number' ? order : Number(order);
+  if (!Number.isFinite(raw)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(entryCount, Math.trunc(raw)));
+}
+
 function normalizeGroupId(raw: unknown, index: number): string {
   if (typeof raw === 'string') {
     const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
@@ -322,11 +607,20 @@ function normalizeGroupName(raw: unknown, fallbackPlatform: PlatformId): string 
   if (typeof raw === 'string') {
     const name = raw.trim();
     if (name) {
-      return name;
+      return normalizeLegacyTraeBrand(name, fallbackPlatform);
     }
+  }
+  if (fallbackPlatform === 'antigravity') {
+    return 'Antigravity';
+  }
+  if (fallbackPlatform === 'antigravity_ide') {
+    return 'Antigravity IDE';
   }
   if (fallbackPlatform === 'codebuddy_cn') {
     return 'CodeBuddy CN';
+  }
+  if (fallbackPlatform === 'qoder_cn') {
+    return 'Qoder CN';
   }
   if (fallbackPlatform === 'github-copilot') {
     return 'GitHub Copilot';
@@ -334,27 +628,70 @@ function normalizeGroupName(raw: unknown, fallbackPlatform: PlatformId): string 
   if (fallbackPlatform === 'zed') {
     return 'Zed';
   }
+  if (fallbackPlatform === 'claude_manager') {
+    return 'Claude';
+  }
+  if (fallbackPlatform === 'codex_api_service') {
+    return 'Codex API';
+  }
+  if (fallbackPlatform === 'workbuddy_ai') {
+    return 'WorkBuddy AI';
+  }
   if (fallbackPlatform === 'workbuddy') {
     return 'WorkBuddy';
+  }
+  if (fallbackPlatform === 'minimaxcode') {
+    return 'MiniMax Code';
   }
   if (fallbackPlatform === 'qoder') {
     return 'Qoder';
   }
+  if (fallbackPlatform === 'zcode') {
+    return 'ZCode';
+  }
+  if (fallbackPlatform === 't3code') {
+    return 'T3 Code';
+  }
   if (fallbackPlatform === 'trae') {
     return 'Trae';
   }
-  if (fallbackPlatform === 'gemini') {
-    return 'Gemini Cli';
+  if (fallbackPlatform === 'trae_solo') {
+    return 'TraeWork';
+  }
+  if (fallbackPlatform === 'trae_cn') {
+    return 'Trae CN';
+  }
+  if (fallbackPlatform === 'trae_solo_cn') {
+    return 'TraeWork CN';
+  }
+  if (fallbackPlatform === 'grok') {
+    return 'Grok CLI';
   }
   return fallbackPlatform.charAt(0).toUpperCase() + fallbackPlatform.slice(1);
 }
 
-function normalizeGroupChildName(raw: unknown): string | undefined {
+function normalizeLegacyTraeBrand(name: string, platformId: PlatformId): string {
+  const legacyName = name.replace(/\u200b$/, '');
+  if (platformId === 'trae_solo' && legacyName === 'TRAE SOLO') return 'TraeWork';
+  if (platformId === 'trae_solo_cn' && legacyName === 'TRAE SOLO CN') return 'TraeWork CN';
+  return name;
+}
+
+function normalizeGroupChildName(raw: unknown, platformId: PlatformId): string | undefined {
   if (typeof raw !== 'string') {
     return undefined;
   }
   const value = raw.trim();
-  return value || undefined;
+  if (!value) {
+    return undefined;
+  }
+  if (platformId === 'antigravity_ide' && value === 'Antigravity') {
+    return 'Antigravity IDE';
+  }
+  if (platformId === 'claude_manager' && (value === 'Claude' || value === 'Claude CLI')) {
+    return 'Claude';
+  }
+  return normalizeLegacyTraeBrand(value, platformId);
 }
 
 function normalizeGroupChildConfigs(
@@ -379,7 +716,7 @@ function normalizeGroupChildConfigs(
     if (!platformId) {
       continue;
     }
-    const name = normalizeGroupChildName(record.name);
+    const name = normalizeGroupChildName(record.name, platformId);
     const iconKind: PlatformGroupIconKind = record.iconKind === 'custom' ? 'custom' : 'platform';
     const iconPlatformId = ALL_PLATFORM_IDS.includes(record.iconPlatformId as PlatformId)
       ? (record.iconPlatformId as PlatformId)
@@ -408,7 +745,10 @@ function normalizeGroupChildConfigs(
     .filter((item): item is PlatformLayoutGroupChildConfig => !!item);
 }
 
-function normalizePlatformGroups(raw: unknown, fallbackToDefault: boolean): PlatformLayoutGroup[] {
+function normalizePlatformGroups(
+  raw: unknown,
+  fallbackToDefault: boolean,
+): PlatformLayoutGroup[] {
   const source = Array.isArray(raw) ? raw : (fallbackToDefault ? defaultPlatformGroups() : []);
   const result: PlatformLayoutGroup[] = [];
   const usedPlatformIds = new Set<PlatformId>();
@@ -423,7 +763,6 @@ function normalizePlatformGroups(raw: unknown, fallbackToDefault: boolean): Plat
     if (usedGroupIds.has(groupId)) {
       groupId = `${groupId}-${index + 1}`;
     }
-
     const platformIds = sanitizePlatformIds(record.platformIds).filter((platformId) => {
       if (usedPlatformIds.has(platformId)) {
         return false;
@@ -461,28 +800,6 @@ function normalizePlatformGroups(raw: unknown, fallbackToDefault: boolean): Plat
     usedGroupIds.add(groupId);
   });
 
-  for (const platformId of ALL_PLATFORM_IDS) {
-    if (usedPlatformIds.has(platformId)) {
-      continue;
-    }
-    let singletonId = `platform-${platformId}`;
-    let index = 1;
-    while (usedGroupIds.has(singletonId)) {
-      index += 1;
-      singletonId = `platform-${platformId}-${index}`;
-    }
-    result.push({
-      id: singletonId,
-      name: normalizeGroupName(undefined, platformId),
-      platformIds: [platformId],
-      defaultPlatformId: platformId,
-      iconKind: 'platform',
-      iconPlatformId: platformId,
-      childConfigs: [],
-    });
-    usedGroupIds.add(singletonId);
-    usedPlatformIds.add(platformId);
-  }
 
   return result;
 }
@@ -519,7 +836,7 @@ function getAvailableEntryIds(groups: PlatformLayoutGroup[]): PlatformLayoutEntr
     }
   }
 
-  for (const platformId of ALL_PLATFORM_IDS) {
+  for (const platformId of MENU_VISIBLE_PLATFORM_IDS) {
     if (grouped.has(platformId)) {
       continue;
     }
@@ -544,6 +861,7 @@ function buildEntryOrderFromPlatformOrder(
   const addedGroups = new Set<string>();
   const entries: PlatformLayoutEntryId[] = [];
   for (const platformId of order) {
+    if (!isMenuVisiblePlatform(platformId)) continue;
     const groupId = platformToGroup.get(platformId);
     if (groupId) {
       if (!addedGroups.has(groupId)) {
@@ -577,26 +895,14 @@ function normalizeEntryOrder(
     return fallback;
   }
 
-  const hasLegacyGroupedPlatformEntry = rawEntryIds.some((item) => {
-    if (typeof item !== 'string') {
-      return false;
-    }
-    const platformId = parsePlatformEntryId(item);
-    if (!platformId) {
-      return false;
-    }
-    const resolvedEntryId = resolveEntryIdForPlatform(platformId, groups);
-    return resolvedEntryId !== item;
-  });
-  if (hasLegacyGroupedPlatformEntry) {
-    return fallback;
-  }
-
   const seen = new Set<PlatformLayoutEntryId>();
   const entries: PlatformLayoutEntryId[] = [];
   for (const item of rawEntryIds) {
     if (typeof item !== 'string') continue;
-    const entryId = item as PlatformLayoutEntryId;
+    const platformId = parsePlatformEntryId(item);
+    const entryId = platformId
+      ? resolveEntryIdForPlatform(platformId, groups)
+      : (item as PlatformLayoutEntryId);
     if (!availableSet.has(entryId) || seen.has(entryId)) {
       continue;
     }
@@ -617,6 +923,7 @@ function normalizeEntryOrder(
 function normalizeEntryVisibilityList(
   rawEntryIds: unknown,
   orderedEntryIds: PlatformLayoutEntryId[],
+  groups: PlatformLayoutGroup[] = [],
 ): PlatformLayoutEntryId[] {
   if (!Array.isArray(rawEntryIds)) {
     return [];
@@ -626,10 +933,18 @@ function normalizeEntryVisibilityList(
   const entries: PlatformLayoutEntryId[] = [];
   for (const item of rawEntryIds) {
     if (typeof item !== 'string') continue;
-    const entryId = item as PlatformLayoutEntryId;
-    if (!orderSet.has(entryId) || seen.has(entryId)) {
+    let entryId = item as PlatformLayoutEntryId;
+    if (!orderSet.has(entryId) && item.startsWith('platform:')) {
+      const platformId = item.slice('platform:'.length);
+      const mapped = ALL_PLATFORM_IDS.includes(platformId as PlatformId)
+        ? resolveEntryIdForPlatform(platformId as PlatformId, groups)
+        : null;
+      if (!mapped || !orderSet.has(mapped)) continue;
+      entryId = mapped;
+    } else if (!orderSet.has(entryId)) {
       continue;
     }
+    if (seen.has(entryId)) continue;
     seen.add(entryId);
     entries.push(entryId);
   }
@@ -643,8 +958,8 @@ function deriveEntryVisibilityFromLegacyPlatforms(
 ): PlatformLayoutEntryId[] {
   const legacySet = new Set(legacyIds);
   return orderedEntryIds.filter((entryId) => {
-    const platformId = resolveEntryDefaultPlatformId(entryId, groups);
-    return !!platformId && legacySet.has(platformId);
+    const platformIds = resolveEntryPlatformIds(entryId, groups);
+    return platformIds.some((platformId) => legacySet.has(platformId));
   });
 }
 
@@ -654,7 +969,7 @@ function normalizeHiddenEntryIds(
   groups: PlatformLayoutGroup[],
   legacyHiddenPlatformIds: PlatformId[],
 ): PlatformLayoutEntryId[] {
-  const normalized = normalizeEntryVisibilityList(rawHiddenEntryIds, orderedEntryIds);
+  const normalized = normalizeEntryVisibilityList(rawHiddenEntryIds, orderedEntryIds, groups);
   if (normalized.length > 0) {
     return normalized;
   }
@@ -689,48 +1004,28 @@ function normalizeHiddenEntryIds(
 function normalizeSidebarEntryIds(
   rawSidebarEntryIds: unknown,
   orderedEntryIds: PlatformLayoutEntryId[],
-  hiddenEntryIds: PlatformLayoutEntryId[],
   groups: PlatformLayoutGroup[],
   legacySidebarPlatformIds: PlatformId[],
 ): PlatformLayoutEntryId[] {
-  const hiddenSet = new Set(hiddenEntryIds);
-  const normalized = normalizeEntryVisibilityList(rawSidebarEntryIds, orderedEntryIds)
-    .filter((entryId) => !hiddenSet.has(entryId));
-  if (normalized.length > 0) {
-    return normalized;
-  }
-
   if (Array.isArray(rawSidebarEntryIds)) {
-    const rawItems = rawSidebarEntryIds.filter((item): item is string => typeof item === 'string');
-    if (rawItems.length === 0) {
-      return [];
-    }
-
-    const isLegacyPlatformEntryList = rawItems.every((entryId) => {
-      const platformId = parsePlatformEntryId(entryId);
-      if (!platformId) {
-        return false;
-      }
-      const resolvedEntryId = resolveEntryIdForPlatform(platformId, groups);
-      return resolvedEntryId !== entryId;
-    });
-
-    if (!isLegacyPlatformEntryList) {
-      return [];
-    }
+    const availableEntryIds = [
+      ...orderedEntryIds,
+      ...groups.flatMap((group) => group.platformIds.filter(isMenuVisiblePlatform).map(makePlatformEntryId)),
+    ];
+    return normalizeEntryVisibilityList(rawSidebarEntryIds, availableEntryIds, groups);
   }
 
   const fallback = deriveEntryVisibilityFromLegacyPlatforms(
     legacySidebarPlatformIds,
     orderedEntryIds,
     groups,
-  ).filter((entryId) => !hiddenSet.has(entryId));
+  );
 
   if (fallback.length > 0) {
     return fallback;
   }
 
-  return orderedEntryIds.filter((entryId) => !hiddenSet.has(entryId));
+  return orderedEntryIds;
 }
 
 function derivePlatformOrderFromEntryOrder(
@@ -797,15 +1092,11 @@ function deriveHiddenPlatformIds(
 
 function deriveSidebarPlatformIds(
   sidebarEntryIds: PlatformLayoutEntryId[],
-  hiddenEntryIds: PlatformLayoutEntryId[],
+  _hiddenEntryIds: PlatformLayoutEntryId[],
   groups: PlatformLayoutGroup[],
 ): PlatformId[] {
-  const hiddenSet = new Set(hiddenEntryIds);
   const result: PlatformId[] = [];
   for (const entryId of sidebarEntryIds) {
-    if (hiddenSet.has(entryId)) {
-      continue;
-    }
     const platformId = resolveEntryDefaultPlatformId(entryId, groups);
     if (!platformId || result.includes(platformId)) {
       continue;
@@ -827,7 +1118,13 @@ function toTrayGroupPayload(groups: PlatformLayoutGroup[]) {
 function syncTrayLayoutToBackend(
   state: Pick<
     PlatformLayoutState,
-    'orderedPlatformIds' | 'trayPlatformIds' | 'traySortMode' | 'orderedEntryIds' | 'platformGroups'
+    | 'orderedPlatformIds'
+    | 'trayPlatformIds'
+    | 'traySortMode'
+    | 'orderedEntryIds'
+    | 'platformGroups'
+    | 'hiddenPlatformIds'
+    | 'disabledPlatformIds'
   >,
 ) {
   invoke('save_tray_platform_layout', {
@@ -836,6 +1133,8 @@ function syncTrayLayoutToBackend(
     trayPlatformIds: state.trayPlatformIds,
     orderedEntryIds: state.orderedEntryIds,
     platformGroups: toTrayGroupPayload(state.platformGroups),
+    hiddenPlatformIds: state.hiddenPlatformIds,
+    disabledPlatformIds: state.disabledPlatformIds,
   }).catch((error) => {
     console.error('同步托盘平台布局失败:', error);
   });
@@ -844,7 +1143,13 @@ function syncTrayLayoutToBackend(
 function scheduleTrayLayoutSync(
   state: Pick<
     PlatformLayoutState,
-    'orderedPlatformIds' | 'trayPlatformIds' | 'traySortMode' | 'orderedEntryIds' | 'platformGroups'
+    | 'orderedPlatformIds'
+    | 'trayPlatformIds'
+    | 'traySortMode'
+    | 'orderedEntryIds'
+    | 'platformGroups'
+    | 'hiddenPlatformIds'
+    | 'disabledPlatformIds'
   >,
 ) {
   if (typeof window === 'undefined') {
@@ -863,6 +1168,7 @@ function normalizeStateData(
   raw: {
     orderedPlatformIds: PlatformId[];
     hiddenPlatformIds: PlatformId[];
+    disabledPlatformIds?: PlatformId[];
     sidebarPlatformIds: PlatformId[];
     trayPlatformIds: PlatformId[];
     traySortMode: 'auto' | 'manual';
@@ -870,15 +1176,26 @@ function normalizeStateData(
     orderedEntryIds: PlatformLayoutEntryId[];
     hiddenEntryIds: PlatformLayoutEntryId[];
     sidebarEntryIds: PlatformLayoutEntryId[];
+    antigravityGroupFirstMigrated?: boolean;
+    traeSuiteDefaultGroupRestored?: boolean;
+    codexApiServiceSuiteMigrated?: boolean;
+    apiRelaySidebarVisible?: boolean;
+    apiRelayDashboardVisible?: boolean;
+    apiRelayEntryOrder?: number;
   },
   options: {
     allowLegacyTrayMigration?: boolean;
   } = {},
 ): NormalizedLayoutStateData {
-  const orderedPlatformIds = normalizeOrder(raw.orderedPlatformIds);
+  const normalizedPlatformOrder = normalizeOrder(raw.orderedPlatformIds);
   const platformGroups = normalizePlatformGroups(raw.platformGroups, false)
-    .map((group) => sortGroupPlatformsByOrder(group, orderedPlatformIds));
-  const orderedEntryIds = normalizeEntryOrder(raw.orderedEntryIds, platformGroups, orderedPlatformIds);
+    .map((group) => sortGroupPlatformsByOrder(group, normalizedPlatformOrder));
+  const orderedEntryIds = normalizeEntryOrder(raw.orderedEntryIds, platformGroups, normalizedPlatformOrder);
+  const orderedPlatformIds = derivePlatformOrderFromEntryOrder(
+    orderedEntryIds,
+    platformGroups,
+    normalizedPlatformOrder,
+  );
   const hiddenEntryIds = normalizeHiddenEntryIds(
     raw.hiddenEntryIds,
     orderedEntryIds,
@@ -888,7 +1205,6 @@ function normalizeStateData(
   const sidebarEntryIds = normalizeSidebarEntryIds(
     raw.sidebarEntryIds,
     orderedEntryIds,
-    hiddenEntryIds,
     platformGroups,
     normalizeSidebar(raw.sidebarPlatformIds, []),
   );
@@ -899,6 +1215,9 @@ function normalizeStateData(
   return {
     orderedPlatformIds,
     hiddenPlatformIds,
+    // 禁用集合与「隐藏」正交：隐藏只影响显示，禁用才停止自动活动。
+    // 只接受裸平台 ID，调用方需先用 parsePlatformEntryId 从 `platform:xxx` 解析。
+    disabledPlatformIds: sanitizePlatformIds(raw.disabledPlatformIds ?? []),
     sidebarPlatformIds,
     trayPlatformIds: normalizeTray(
       raw.trayPlatformIds,
@@ -910,33 +1229,53 @@ function normalizeStateData(
     orderedEntryIds,
     hiddenEntryIds,
     sidebarEntryIds,
+    antigravityGroupFirstMigrated:
+      raw.antigravityGroupFirstMigrated !== false,
+    traeSuiteDefaultGroupRestored: raw.traeSuiteDefaultGroupRestored !== false,
+    codexApiServiceSuiteMigrated: raw.codexApiServiceSuiteMigrated !== false,
+    independentPlatformsMigrated: true,
+    codexApiServiceDefaultGrouped: true,
+    apiRelaySidebarVisible: raw.apiRelaySidebarVisible !== false,
+    apiRelayDashboardVisible: raw.apiRelayDashboardVisible !== false,
+    apiRelayEntryOrder: normalizeApiRelayEntryOrder(raw.apiRelayEntryOrder, orderedEntryIds.length),
   };
 }
 
 function loadPersistedState(): NormalizedLayoutStateData {
   try {
-    const raw = localStorage.getItem(PLATFORM_LAYOUT_STORAGE_KEY);
+    const raw = readPlatformLayout();
     if (!raw) {
+      const defaultGroups = defaultPlatformGroups();
+      const defaultOrder = defaultPlatformOrder();
       const defaults = normalizeStateData({
-        orderedPlatformIds: [...ALL_PLATFORM_IDS],
+        orderedPlatformIds: defaultOrder,
         hiddenPlatformIds: [],
-        sidebarPlatformIds: ['antigravity', 'codex'],
-        trayPlatformIds: [...ALL_PLATFORM_IDS],
+        disabledPlatformIds: [],
+        sidebarPlatformIds: defaultSidebarPlatformIds(),
+        trayPlatformIds: defaultOrder,
         traySortMode: 'auto',
-        platformGroups: defaultPlatformGroups(),
-        orderedEntryIds: buildEntryOrderFromPlatformOrder(ALL_PLATFORM_IDS, defaultPlatformGroups()),
+        platformGroups: defaultGroups,
+        orderedEntryIds: buildEntryOrderFromPlatformOrder(defaultOrder, defaultGroups),
         hiddenEntryIds: [],
-        sidebarEntryIds: [makePlatformEntryId('antigravity'), makePlatformEntryId('codex')],
+        sidebarEntryIds: defaultSidebarEntryIds(defaultGroups),
+        antigravityGroupFirstMigrated: true,
+        traeSuiteDefaultGroupRestored: true,
+        codexApiServiceSuiteMigrated: true,
+        apiRelaySidebarVisible: true,
+        apiRelayDashboardVisible: true,
+        apiRelayEntryOrder: 0,
       });
       return defaults;
     }
 
-    const parsed = JSON.parse(raw) as PersistedPlatformLayout;
-
-    const orderedPlatformIds = normalizeOrder(parsed.orderedPlatformIds ?? ALL_PLATFORM_IDS);
+    const parsed = mergeAntigravityLayoutEntries(
+      migrateAutomaticPlatformGroups(JSON.parse(raw) as PersistedPlatformLayout),
+    );
+    const antigravityGroupFirstMigrated = parsed.antigravityGroupFirstMigrated === true;
+    const orderedPlatformIds = normalizeOrder(parsed.orderedPlatformIds ?? defaultPlatformOrder());
     const hiddenPlatformIds = normalizeHidden(parsed.hiddenPlatformIds ?? []);
     const sidebarPlatformIds = normalizeSidebar(
-      parsed.sidebarPlatformIds ?? ['antigravity', 'codex'],
+      parsed.sidebarPlatformIds ?? defaultSidebarPlatformIds(),
       hiddenPlatformIds,
     );
 
@@ -955,17 +1294,17 @@ function loadPersistedState(): NormalizedLayoutStateData {
     const sidebarEntryIds = normalizeSidebarEntryIds(
       parsed.sidebarEntryIds,
       orderedEntryIds,
-      hiddenEntryIds,
       platformGroups,
       sidebarPlatformIds,
     );
 
-    return normalizeStateData({
+    const normalized = normalizeStateData({
       orderedPlatformIds,
       hiddenPlatformIds,
+      disabledPlatformIds: parsed.disabledPlatformIds,
       sidebarPlatformIds,
       trayPlatformIds: normalizeTray(
-        parsed.trayPlatformIds ?? ALL_PLATFORM_IDS,
+        parsed.trayPlatformIds ?? defaultPlatformOrder(),
         sanitizePlatformIds(parsed.orderedPlatformIds ?? []),
         true,
       ),
@@ -974,18 +1313,36 @@ function loadPersistedState(): NormalizedLayoutStateData {
       orderedEntryIds,
       hiddenEntryIds,
       sidebarEntryIds,
+      antigravityGroupFirstMigrated,
+      traeSuiteDefaultGroupRestored: true,
+      codexApiServiceSuiteMigrated: true,
+      apiRelaySidebarVisible: parsed.apiRelaySidebarVisible,
+      apiRelayDashboardVisible: parsed.apiRelayDashboardVisible,
+      apiRelayEntryOrder: parsed.apiRelayEntryOrder,
     });
+    // Normalize in memory only. Startup migration is not a user edit and must
+    // not get a fresh revision before durable preferences have been loaded.
+    return normalized;
   } catch {
+    const defaultGroups = defaultPlatformGroups();
+    const defaultOrder = defaultPlatformOrder();
     return normalizeStateData({
-      orderedPlatformIds: [...ALL_PLATFORM_IDS],
+      orderedPlatformIds: defaultOrder,
       hiddenPlatformIds: [],
-      sidebarPlatformIds: ['antigravity', 'codex'],
-      trayPlatformIds: [...ALL_PLATFORM_IDS],
+      disabledPlatformIds: [],
+      sidebarPlatformIds: defaultSidebarPlatformIds(),
+      trayPlatformIds: defaultOrder,
       traySortMode: 'auto',
-      platformGroups: defaultPlatformGroups(),
-      orderedEntryIds: buildEntryOrderFromPlatformOrder(ALL_PLATFORM_IDS, defaultPlatformGroups()),
+      platformGroups: defaultGroups,
+      orderedEntryIds: buildEntryOrderFromPlatformOrder(defaultOrder, defaultGroups),
       hiddenEntryIds: [],
-      sidebarEntryIds: [makePlatformEntryId('antigravity'), makePlatformEntryId('codex')],
+      sidebarEntryIds: defaultSidebarEntryIds(defaultGroups),
+      antigravityGroupFirstMigrated: true,
+      traeSuiteDefaultGroupRestored: true,
+      codexApiServiceSuiteMigrated: true,
+      apiRelaySidebarVisible: true,
+      apiRelayDashboardVisible: true,
+      apiRelayEntryOrder: 0,
     });
   }
 }
@@ -995,6 +1352,7 @@ function persist(
     PlatformLayoutState,
     | 'orderedPlatformIds'
     | 'hiddenPlatformIds'
+    | 'disabledPlatformIds'
     | 'sidebarPlatformIds'
     | 'trayPlatformIds'
     | 'traySortMode'
@@ -1002,10 +1360,18 @@ function persist(
     | 'orderedEntryIds'
     | 'hiddenEntryIds'
     | 'sidebarEntryIds'
+    | 'antigravityGroupFirstMigrated'
+    | 'traeSuiteDefaultGroupRestored'
+    | 'codexApiServiceSuiteMigrated'
+    | 'independentPlatformsMigrated'
+    | 'codexApiServiceDefaultGrouped'
+    | 'apiRelaySidebarVisible'
+    | 'apiRelayDashboardVisible'
+    | 'apiRelayEntryOrder'
   >,
 ) {
   try {
-    localStorage.setItem(PLATFORM_LAYOUT_STORAGE_KEY, JSON.stringify(state));
+    persistPlatformLayout(JSON.stringify(state));
   } catch {
     // ignore persistence failures
   }
@@ -1028,6 +1394,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds: current,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: 'manual',
@@ -1035,6 +1402,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: nextOrderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1050,6 +1420,37 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
   setHiddenPlatform: (id, hidden) => {
     const entryId = resolveEntryIdForPlatform(id, get().platformGroups);
     get().setHiddenEntry(entryId, hidden);
+  },
+
+  toggleDisabledPlatform: (id) => {
+    get().setDisabledPlatform(id, !get().disabledPlatformIds.includes(id));
+  },
+
+  setDisabledPlatform: (id, disabled) => {
+    const current = get().disabledPlatformIds;
+    if (current.includes(id) === disabled) return;
+
+    const next = normalizeStateData({
+      orderedPlatformIds: get().orderedPlatformIds,
+      hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: disabled
+        ? [...current, id]
+        : current.filter((item) => item !== id),
+      sidebarPlatformIds: get().sidebarPlatformIds,
+      trayPlatformIds: get().trayPlatformIds,
+      traySortMode: get().traySortMode,
+      platformGroups: get().platformGroups,
+      orderedEntryIds: get().orderedEntryIds,
+      hiddenEntryIds: get().hiddenEntryIds,
+      sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
+    });
+
+    set(next);
+    persist(next);
+    scheduleTrayLayoutSync(next);
   },
 
   toggleSidebarPlatform: (id) => {
@@ -1081,6 +1482,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: 'manual',
@@ -1088,6 +1490,50 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: current,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
+    });
+
+    set(next);
+    persist(next);
+    scheduleTrayLayoutSync(next);
+  },
+
+  setLayoutEntryOrder: (entryIds, apiRelayEntryOrder) => {
+    const normalizedEntryIds = normalizeEntryOrder(
+      entryIds,
+      get().platformGroups,
+      get().orderedPlatformIds,
+    );
+    const orderedPlatformIds = derivePlatformOrderFromEntryOrder(
+      normalizedEntryIds,
+      get().platformGroups,
+      get().orderedPlatformIds,
+    );
+    const nextGroups = get().platformGroups.map((group) =>
+      sortGroupPlatformsByOrder(group, orderedPlatformIds),
+    );
+    const orderedEntryIds = normalizeEntryOrder(
+      normalizedEntryIds,
+      nextGroups,
+      orderedPlatformIds,
+    );
+
+    const next = normalizeStateData({
+      orderedPlatformIds,
+      hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
+      sidebarPlatformIds: get().sidebarPlatformIds,
+      trayPlatformIds: get().trayPlatformIds,
+      traySortMode: 'manual',
+      platformGroups: nextGroups,
+      orderedEntryIds,
+      hiddenEntryIds: get().hiddenEntryIds,
+      sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder,
     });
 
     set(next);
@@ -1164,6 +1610,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: 'manual',
@@ -1171,6 +1618,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1186,6 +1636,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds: get().orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: get().traySortMode,
@@ -1193,6 +1644,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: get().orderedEntryIds,
       hiddenEntryIds: nextHidden,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1206,10 +1660,6 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
   },
 
   toggleSidebarEntry: (id) => {
-    if (get().hiddenEntryIds.includes(id)) {
-      return;
-    }
-
     const current = [...get().sidebarEntryIds];
     let nextSidebar: PlatformLayoutEntryId[] = [];
 
@@ -1222,6 +1672,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds: get().orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: get().traySortMode,
@@ -1229,6 +1680,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: get().orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: nextSidebar,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1239,6 +1693,43 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const has = get().sidebarEntryIds.includes(id);
     if ((enabled && has) || (!enabled && !has)) return;
     get().toggleSidebarEntry(id);
+  },
+
+  setApiRelaySidebarVisible: (visible) => {
+    if (get().apiRelaySidebarVisible === visible) {
+      return;
+    }
+    const next = {
+      ...get(),
+      apiRelaySidebarVisible: visible,
+    };
+    set({ apiRelaySidebarVisible: visible });
+    persist(next);
+  },
+
+  setApiRelayDashboardVisible: (visible) => {
+    if (get().apiRelayDashboardVisible === visible) {
+      return;
+    }
+    const next = {
+      ...get(),
+      apiRelayDashboardVisible: visible,
+    };
+    set({ apiRelayDashboardVisible: visible });
+    persist(next);
+  },
+
+  setApiRelayEntryOrder: (order) => {
+    const nextOrder = normalizeApiRelayEntryOrder(order, get().orderedEntryIds.length);
+    if (get().apiRelayEntryOrder === nextOrder) {
+      return;
+    }
+    const next = {
+      ...get(),
+      apiRelayEntryOrder: nextOrder,
+    };
+    set({ apiRelayEntryOrder: nextOrder });
+    persist(next);
   },
 
   syncSidebarEntriesFromDashboard: () => {
@@ -1255,6 +1746,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds: get().orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: get().traySortMode,
@@ -1262,6 +1754,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: get().orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: nextSidebarEntries,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1310,10 +1805,10 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       normalizedGroups,
       get().orderedPlatformIds,
     );
-
     const next = normalizeStateData({
       orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: get().traySortMode,
@@ -1321,6 +1816,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1344,6 +1842,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: get().trayPlatformIds,
       traySortMode: get().traySortMode,
@@ -1351,6 +1850,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1368,6 +1870,7 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
     const next = normalizeStateData({
       orderedPlatformIds: get().orderedPlatformIds,
       hiddenPlatformIds: get().hiddenPlatformIds,
+      disabledPlatformIds: get().disabledPlatformIds,
       sidebarPlatformIds: get().sidebarPlatformIds,
       trayPlatformIds: normalizeTray(nextTray),
       traySortMode: get().traySortMode,
@@ -1375,6 +1878,9 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       orderedEntryIds: get().orderedEntryIds,
       hiddenEntryIds: get().hiddenEntryIds,
       sidebarEntryIds: get().sidebarEntryIds,
+      apiRelaySidebarVisible: get().apiRelaySidebarVisible,
+      apiRelayDashboardVisible: get().apiRelayDashboardVisible,
+      apiRelayEntryOrder: get().apiRelayEntryOrder,
     });
 
     set(next);
@@ -1396,21 +1902,31 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
       traySortMode: state.traySortMode,
       orderedEntryIds: state.orderedEntryIds,
       platformGroups: state.platformGroups,
+      hiddenPlatformIds: state.hiddenPlatformIds,
+      disabledPlatformIds: state.disabledPlatformIds,
     });
   },
 
   resetPlatformLayout: () => {
     const defaults = defaultPlatformGroups();
+    const defaultOrder = defaultPlatformOrder();
     const next = normalizeStateData({
-      orderedPlatformIds: [...ALL_PLATFORM_IDS],
+      orderedPlatformIds: defaultOrder,
       hiddenPlatformIds: [],
-      sidebarPlatformIds: ['antigravity', 'codex'],
-      trayPlatformIds: [...ALL_PLATFORM_IDS],
+      disabledPlatformIds: [],
+      sidebarPlatformIds: defaultSidebarPlatformIds(),
+      trayPlatformIds: defaultOrder,
       traySortMode: 'auto',
       platformGroups: defaults,
-      orderedEntryIds: buildEntryOrderFromPlatformOrder(ALL_PLATFORM_IDS, defaults),
+      orderedEntryIds: buildEntryOrderFromPlatformOrder(defaultOrder, defaults),
       hiddenEntryIds: [],
-      sidebarEntryIds: [makePlatformEntryId('antigravity'), makePlatformEntryId('codex')],
+      sidebarEntryIds: defaultSidebarEntryIds(defaults),
+      antigravityGroupFirstMigrated: true,
+      traeSuiteDefaultGroupRestored: true,
+      codexApiServiceSuiteMigrated: true,
+      apiRelaySidebarVisible: true,
+      apiRelayDashboardVisible: true,
+      apiRelayEntryOrder: 0,
     });
 
     set(next);
@@ -1420,6 +1936,12 @@ export const usePlatformLayoutStore = create<PlatformLayoutState>((set, get) => 
 }));
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('agtools:platform-layout-hydrated', () => {
+    // Hydration can finish after the store module has initialized. Reload the
+    // committed value after hydration or a successful configuration restore.
+    usePlatformLayoutStore.setState(loadPersistedState());
+    usePlatformLayoutStore.getState().syncTrayLayout();
+  });
   window.setTimeout(() => {
     usePlatformLayoutStore.getState().syncTrayLayout();
   }, 0);

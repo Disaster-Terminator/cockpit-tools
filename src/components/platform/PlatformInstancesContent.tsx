@@ -2,7 +2,7 @@ import { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus } from 'lucide-react';
 import type { InstanceStoreState } from '../../stores/createInstanceStore';
-import type { InstanceProfile } from '../../types/instance';
+import type { InstanceLaunchMode, InstanceProfile } from '../../types/instance';
 import { InstancesManager } from '../InstancesManager';
 
 type AccountLike = {
@@ -12,17 +12,25 @@ type AccountLike = {
 
 type InstancesAppType =
   | 'antigravity'
+  | 'antigravity_ide'
   | 'codex'
+  | 'claude'
   | 'vscode'
   | 'windsurf'
   | 'kiro'
   | 'cursor'
-  | 'gemini'
+  | 'grok'
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
   | 'trae'
-  | 'workbuddy';
+  | 'trae_solo'
+  | 'trae_cn'
+  | 'trae_solo_cn'
+  | 'workbuddy'
+  | 'minimax_code'
+  | 'zcode'
+  | 't3code';
 
 interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   instanceStore: InstanceStoreState;
@@ -30,6 +38,7 @@ interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   fetchAccounts: () => Promise<void>;
   renderAccountQuotaPreview: (account: TAccount) => ReactNode;
   renderAccountBadge?: (account: TAccount) => ReactNode;
+  getAccountDisplayText?: (account: TAccount) => string;
   getAccountSearchText: (account: TAccount) => string;
   appType: InstancesAppType;
   isSupported: boolean;
@@ -38,7 +47,15 @@ interface PlatformInstancesContentProps<TAccount extends AccountLike> {
   unsupportedDescKey: string;
   unsupportedDescDefault: string;
   onInstanceStarted?: (instance: InstanceProfile) => void | Promise<void>;
+  onBeforeStart?: (instance: InstanceProfile) => boolean | Promise<boolean>;
+  onInstanceStartError?: (
+    error: unknown,
+    instance: InstanceProfile,
+  ) => boolean | Promise<boolean>;
   resolveStartSuccessMessage?: (instance: InstanceProfile) => string;
+  isAccountAllowedForLaunchMode?: (account: TAccount, launchMode: InstanceLaunchMode) => boolean;
+  toolbarExtraActions?: ReactNode;
+  onManageInstanceProviders?: (instance: InstanceProfile) => void;
 }
 
 export function PlatformInstancesContent<TAccount extends AccountLike>({
@@ -47,6 +64,7 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
   fetchAccounts,
   renderAccountQuotaPreview,
   renderAccountBadge,
+  getAccountDisplayText,
   getAccountSearchText,
   appType,
   isSupported,
@@ -55,7 +73,12 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
   unsupportedDescKey,
   unsupportedDescDefault,
   onInstanceStarted,
+  onBeforeStart,
+  onInstanceStartError,
   resolveStartSuccessMessage,
+  isAccountAllowedForLaunchMode,
+  toolbarExtraActions,
+  onManageInstanceProviders,
 }: PlatformInstancesContentProps<TAccount>) {
   const { t } = useTranslation();
 
@@ -82,10 +105,16 @@ export function PlatformInstancesContent<TAccount extends AccountLike>({
         fetchAccounts={fetchAccounts}
         renderAccountQuotaPreview={renderAccountQuotaPreview}
         renderAccountBadge={renderAccountBadge}
+        getAccountDisplayText={getAccountDisplayText}
         getAccountSearchText={getAccountSearchText}
         appType={appType}
         onInstanceStarted={onInstanceStarted}
+        onBeforeStart={onBeforeStart}
+        onInstanceStartError={onInstanceStartError}
         resolveStartSuccessMessage={resolveStartSuccessMessage}
+        isAccountAllowedForLaunchMode={isAccountAllowedForLaunchMode}
+        toolbarExtraActions={toolbarExtraActions}
+        onManageInstanceProviders={onManageInstanceProviders}
       />
     </div>
   );

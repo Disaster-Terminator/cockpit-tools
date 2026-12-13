@@ -8,8 +8,14 @@ use crate::modules::logger;
 const CODEBUDDY_API_ENDPOINT: &str = "https://www.codebuddy.cn";
 const CODEBUDDY_API_PREFIX: &str = "/v2/plugin";
 const CODEBUDDY_PLATFORM: &str = "ide";
+// CodeBuddy 网关会拒绝缺少 User-Agent 的请求（HTTP 403 / code=10085）。
+// 官方桌面端通过 Chromium 发起请求，使用浏览器风格 UA。
+const CODEBUDDY_HTTP_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const OAUTH_TIMEOUT_SECONDS: u64 = 600;
 const OAUTH_POLL_INTERVAL_MS: u64 = 1500;
+/// 企业版套餐代码（本地标识，用于前端识别企业用量资源）
+pub const ENTERPRISE_PACKAGE_CODE: &str = "TCACA_code_enterprise";
 
 #[derive(Clone)]
 struct PendingOAuthState {
@@ -40,9 +46,14 @@ fn generate_login_id() -> String {
     )
 }
 
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                  (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .user_agent(UA)
         .timeout(std::time::Duration::from_secs(30))
+        .user_agent(CODEBUDDY_HTTP_USER_AGENT)
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
 }
@@ -54,27 +65,91 @@ fn normalize_non_empty(value: Option<&str>) -> Option<String> {
         .map(|v| v.to_string())
 }
 
-fn normalize_product_code(value: Option<&str>) -> String {
-    normalize_non_empty(value).unwrap_or_else(|| "p_tcaca".to_string())
-}
-
-fn normalize_user_resource_status(status: &[i32]) -> Vec<i32> {
-    let mut normalized: Vec<i32> = status.iter().copied().filter(|v| *v >= 0).collect();
-    if normalized.is_empty() {
-        return vec![0, 3];
-    }
-    normalized.sort_unstable();
-    normalized.dedup();
-    normalized
-}
-
-fn build_default_user_resource_time_range() -> (String, String) {
+fn build_user_resource_request_body() -> Value {
     let now = chrono::Local::now();
-    let begin = now.format("%Y-%m-%d %H:%M:%S").to_string();
-    let end = (now + chrono::Duration::days(365 * 101))
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
-    (begin, end)
+    let end = now + chrono::Duration::days(365 * 101);
+    let format_time =
+        |value: chrono::DateTime<chrono::Local>| value.format("%Y-%m-%d %H:%M:%S").to_string();
+    json!({
+        "PageNumber": 1,
+        "PageSize": 100,
+        "ProductCode": "p_tcaca",
+        "Status": [0, 3],
+        "PackageEndTimeRangeBegin": format_time(now),
+        "PackageEndTimeRangeEnd": format_time(end)
+    })
+}
+
+fn user_resource_items(body: &Value) -> Option<&Vec<Value>> {
+    [
+        "/data/resources",
+        "/data/data/resources",
+        "/data/Response/Data/Accounts",
+        "/data/data/Response/Data/Accounts",
+        "/Response/Data/Accounts",
+    ]
+    .into_iter()
+    .find_map(|path| body.pointer(path).and_then(Value::as_array))
+}
+
+fn user_resource_has_payload(body: &Value) -> bool {
+    user_resource_items(body).is_some_and(|items| !items.is_empty())
+}
+fn user_resource_has_shape(body: &Value) -> bool {
+    user_resource_items(body).is_some()
+}
+
+fn enterprise_usage_data(body: &Value) -> Option<&Value> {
+    body.pointer("/data/data")
+        .or_else(|| body.get("data"))
+        .or(Some(body))
+}
+
+fn token_expiry_at(data: &Value) -> Option<i64> {
+    let parse = |value: Option<&Value>| {
+        value.and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
+    };
+    parse(data.get("expiresAt").or_else(|| data.get("expires_at")))
+        .map(|value| {
+            if value > 0 && value < 100_000_000_000 {
+                value.saturating_mul(1000)
+            } else {
+                value
+            }
+        })
+        .or_else(|| {
+            parse(data.get("expiresIn").or_else(|| data.get("expires_in")))
+                .map(|seconds| chrono::Utc::now().timestamp_millis() + seconds.saturating_mul(1000))
+        })
+}
+fn json_f64(value: Option<&Value>) -> Option<f64> {
+    value.and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_str()?.trim().parse::<f64>().ok())
+    })
+}
+fn json_scalar_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn decorate_login_url(raw_url: &str, version: Option<&str>, login_session_id: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let mut query = url.query_pairs_mut();
+    if let Some(version) = version.filter(|value| !value.trim().is_empty()) {
+        query.append_pair("version", version);
+    }
+    query.append_pair("loginSessionId", login_session_id);
+    drop(query);
+    url.to_string()
 }
 
 fn clear_pending_login(login_id: &str) -> Result<(), String> {
@@ -106,6 +181,10 @@ async fn start_login_with_platform(platform: &str) -> Result<CodebuddyOAuthStart
 
     let resp = client
         .post(&url)
+        .header("X-No-Authorization", "true")
+        .header("X-No-User-Id", "true")
+        .header("X-No-Enterprise-Id", "true")
+        .header("X-No-Department-Info", "true")
         .json(&json!({}))
         .send()
         .await
@@ -140,12 +219,28 @@ async fn start_login_with_platform(platform: &str) -> Result<CodebuddyOAuthStart
         .to_string();
 
     let login_id = generate_login_id();
+    let login_session_id = uuid::Uuid::new_v4().to_string();
+    let configured_path = crate::modules::config::get_user_config().codebuddy_cn_app_path;
+    let version = tokio::task::spawn_blocking(move || {
+        crate::modules::client_version::detect_client_version(
+            "CodeBuddy CN",
+            Some(&configured_path),
+        )
+    })
+    .await
+    .ok()
+    .flatten();
 
-    let verification_uri = if auth_url.is_empty() {
+    let base_verification_uri = if auth_url.is_empty() {
         format!("{}/login?state={}", CODEBUDDY_API_ENDPOINT, state)
     } else {
         auth_url.clone()
     };
+    let verification_uri = decorate_login_url(
+        &base_verification_uri,
+        version.as_deref(),
+        &login_session_id,
+    );
 
     {
         let mut pending = PENDING_OAUTH_STATE
@@ -208,7 +303,15 @@ pub async fn complete_login(login_id: &str) -> Result<CodebuddyOAuthCompletePayl
             CODEBUDDY_API_ENDPOINT, CODEBUDDY_API_PREFIX, state_info.state
         );
 
-        match client.get(&url).send().await {
+        match client
+            .get(&url)
+            .header("X-No-Authorization", "true")
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if let Ok(body) = resp.json::<Value>().await {
                     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -231,10 +334,7 @@ pub async fn complete_login(login_id: &str) -> Result<CodebuddyOAuthCompletePayl
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string());
 
-                                let expires_at = data
-                                    .get("expiresAt")
-                                    .or_else(|| data.get("expires_at"))
-                                    .and_then(|v| v.as_i64());
+                                let expires_at = token_expiry_at(data);
 
                                 let domain = data
                                     .get("domain")
@@ -359,7 +459,10 @@ async fn fetch_account_info(
 
     let mut req = client
         .get(&url)
-        .header("Authorization", format!("Bearer {}", access_token));
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("X-No-User-Id", "true")
+        .header("X-No-Enterprise-Id", "true")
+        .header("X-No-Department-Info", "true");
 
     if let Some(d) = domain {
         req = req.header("X-Domain", d);
@@ -436,7 +539,7 @@ pub async fn refresh_token(
         .post(&url)
         .header("Authorization", format!("Bearer {}", access_token))
         .header("X-Refresh-Token", refresh_token)
-        .json(&json!({}));
+        .header("X-Auth-Refresh-Source", "ide-main");
 
     if let Some(d) = domain {
         req = req.header("X-Domain", d);
@@ -561,20 +664,30 @@ pub async fn fetch_user_resource_with_access_token(
     page_number: i32,
     page_size: i32,
 ) -> Result<Value, String> {
+    let _ = (
+        product_code,
+        status,
+        package_end_time_range_begin,
+        package_end_time_range_end,
+        page_number,
+        page_size,
+    );
+    let body = build_user_resource_request_body();
+    post_user_resource(access_token, uid, enterprise_id, domain, body).await
+}
+
+async fn post_user_resource(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    _domain: Option<&str>,
+    body: Value,
+) -> Result<Value, String> {
     let client = build_client()?;
     let url = format!(
         "{}/v2/billing/meter/get-user-resource",
         CODEBUDDY_API_ENDPOINT
     );
-
-    let body = json!({
-        "PageNumber": page_number,
-        "PageSize": page_size,
-        "ProductCode": product_code,
-        "Status": status,
-        "PackageEndTimeRangeBegin": package_end_time_range_begin,
-        "PackageEndTimeRangeEnd": package_end_time_range_end
-    });
 
     let mut req = client
         .post(&url)
@@ -590,10 +703,6 @@ pub async fn fetch_user_resource_with_access_token(
         req = req.header("X-Enterprise-Id", eid);
         req = req.header("X-Tenant-Id", eid);
     }
-    if let Some(d) = domain {
-        req = req.header("X-Domain", d);
-    }
-
     let resp = req
         .json(&body)
         .send()
@@ -659,29 +768,199 @@ pub async fn fetch_user_resource_with_access_token(
     Ok(body)
 }
 
+/// 企业版用户用量（网页端 /profile/usage 实际使用的接口）
+///
+/// 网页端企业用量走 `POST /v2/billing/meter/get-enterprise-user-usage`，
+/// 企业 ID 通过请求头 `x-enterprise-id` 传递，body 为空。
+/// 而 `/v2/billing/meter/get-user-resource` 对企业成员账号返回空 Accounts。
+pub async fn fetch_enterprise_user_usage(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: &str,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    let client = build_client()?;
+    let url = format!(
+        "{}/v2/billing/meter/get-enterprise-user-usage",
+        CODEBUDDY_API_ENDPOINT
+    );
+
+    let mut req = client
+        .post(&url)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .header("X-Enterprise-Id", enterprise_id)
+        .header("X-Tenant-Id", enterprise_id);
+    if let Some(uid) = uid {
+        req = req.header("X-User-Id", uid);
+    }
+    if let Some(domain) = domain {
+        req = req.header("X-Domain", domain);
+    }
+
+    let resp = req
+        .json(&json!({}))
+        .send()
+        .await
+        .map_err(|e| format!("请求 enterprise user usage 失败: {}", e))?;
+
+    let status_code = resp.status();
+    let body: Value = resp.json().await.map_err(|e| {
+        format!(
+            "解析 enterprise user usage 响应失败: {} (http={})",
+            e,
+            status_code.as_u16()
+        )
+    })?;
+
+    if !status_code.is_success() {
+        let message = body
+            .get("message")
+            .or_else(|| body.get("msg"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        return Err(format!(
+            "请求 enterprise user usage 失败 (http={}): {}",
+            status_code.as_u16(),
+            message
+        ));
+    }
+
+    if let Some(code) = body.get("code").and_then(|v| v.as_i64()) {
+        if code != 0 && code != 200 {
+            let message = body
+                .get("message")
+                .or_else(|| body.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Err(format!(
+                "请求 enterprise user usage 失败 (code={}): {}",
+                code, message
+            ));
+        }
+    }
+
+    if enterprise_usage_data(&body)
+        .and_then(|data| data.get("limit_num").or_else(|| data.get("limitNum")))
+        .and_then(|value| json_f64(Some(value)))
+        .is_none()
+    {
+        return Err("enterprise user usage 响应缺少 limit_num/limitNum".to_string());
+    }
+
+    Ok(body)
+}
+
+/// 将企业用量响应包装成前端可识别的 get-user-resource 结构
+///
+/// 网页端接口返回 `{credit, limitNum, cycleStartTime, cycleEndTime, cycleResetTime}`，
+/// 前端通过 `usage_raw.data.Response.Data.Accounts` 解析配额，
+/// 因此构造一个企业版资源账号，字段与 get-user-resource 对齐。
+pub fn wrap_enterprise_usage_as_resource(usage_body: &Value) -> Result<Value, String> {
+    let data = enterprise_usage_data(usage_body)
+        .ok_or_else(|| "enterprise user usage 响应缺少 data".to_string())?;
+    let limit_num = data
+        .get("limit_num")
+        .or_else(|| data.get("limitNum"))
+        .and_then(|value| json_f64(Some(value)))
+        .ok_or_else(|| "enterprise user usage 响应缺少 limit_num/limitNum".to_string())?;
+    let used_num = data
+        .get("used_num")
+        .or_else(|| data.get("usedNum"))
+        .or_else(|| data.get("credit"))
+        .and_then(|value| json_f64(Some(value)))
+        .ok_or_else(|| "enterprise user usage 响应缺少 credit/used_num".to_string())?;
+    let unlimited = limit_num == -1.0;
+    let remain = if unlimited {
+        -1.0
+    } else {
+        (limit_num - used_num).max(0.0)
+    };
+    let cycle_start_time = json_scalar_string(
+        data.get("cycle_start_time")
+            .or_else(|| data.get("cycleStartTime")),
+    );
+    let cycle_end_time = json_scalar_string(
+        data.get("cycle_end_time")
+            .or_else(|| data.get("cycleEndTime")),
+    );
+    let cycle_reset_time = json_scalar_string(
+        data.get("cycle_reset_time")
+            .or_else(|| data.get("cycleResetTime")),
+    );
+
+    let account = json!({
+        "PackageCode": ENTERPRISE_PACKAGE_CODE,
+        "PackageName": "企业版",
+        "CycleCapacitySizePrecise": limit_num.to_string(),
+        "CycleCapacityRemainPrecise": remain.to_string(),
+        "CycleCapacityUsedPrecise": used_num.to_string(),
+        "CycleCapacitySize": limit_num,
+        "CycleCapacityRemain": remain,
+        "CycleCapacityUsed": used_num,
+        "CapacitySize": limit_num,
+        "CapacityRemain": remain,
+        "CapacityUsed": used_num,
+        "CapacityUnit": "credits",
+        "CycleStartTime": cycle_start_time,
+        "CycleEndTime": cycle_end_time,
+        "CycleResetTime": cycle_reset_time,
+        "Unlimited": unlimited,
+        "Status": 0
+    });
+
+    Ok(json!({
+        "code": 0,
+        "msg": "OK",
+        "data": {
+            "Response": {
+                "Data": {
+                    "Accounts": [account],
+                    "TotalCount": 1,
+                    "TotalDosage": used_num
+                }
+            }
+        }
+    }))
+}
+
 async fn fetch_user_resource_with_access_token_default(
     access_token: &str,
     uid: Option<&str>,
     enterprise_id: Option<&str>,
     domain: Option<&str>,
 ) -> Result<Value, String> {
-    let product_code = normalize_product_code(None);
-    let status = normalize_user_resource_status(&[]);
-    let (package_end_time_range_begin, package_end_time_range_end) =
-        build_default_user_resource_time_range();
-    fetch_user_resource_with_access_token(
+    let payload = post_user_resource(
         access_token,
         uid,
         enterprise_id,
         domain,
-        product_code.as_str(),
-        &status,
-        package_end_time_range_begin.as_str(),
-        package_end_time_range_end.as_str(),
-        1,
-        100,
+        build_user_resource_request_body(),
     )
-    .await
+    .await?;
+    if user_resource_has_payload(&payload) {
+        Ok(payload)
+    } else if user_resource_has_shape(&payload) {
+        Err("user resource 响应未包含可用资源".to_string())
+    } else {
+        Err("user resource 响应缺少 resources/Accounts".to_string())
+    }
+}
+
+async fn fetch_quota_resource_for_account(
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(enterprise_id) = enterprise_id {
+        let body = fetch_enterprise_user_usage(access_token, uid, enterprise_id, domain).await?;
+        wrap_enterprise_usage_as_resource(&body)
+    } else {
+        fetch_user_resource_with_access_token_default(access_token, uid, None, domain).await
+    }
 }
 
 async fn refresh_payload_for_account_inner(
@@ -710,11 +989,7 @@ async fn refresh_payload_for_account_inner(
                     .map(|s| s.to_string())
                     .or_else(|| account.refresh_token.clone());
 
-                new_expires_at = token_data
-                    .get("expiresAt")
-                    .or_else(|| token_data.get("expires_at"))
-                    .and_then(|v| v.as_i64())
-                    .or(account.expires_at);
+                new_expires_at = token_expiry_at(&token_data).or(account.expires_at);
 
                 new_domain = token_data
                     .get("domain")
@@ -764,7 +1039,7 @@ async fn refresh_payload_for_account_inner(
         resolved_enterprise_id.is_some(),
         new_domain.is_some()
     ));
-    let user_resource = match fetch_user_resource_with_access_token_default(
+    let user_resource = match fetch_quota_resource_for_account(
         new_access_token.as_str(),
         resolved_uid.as_deref(),
         resolved_enterprise_id.as_deref(),
@@ -773,7 +1048,7 @@ async fn refresh_payload_for_account_inner(
     .await
     {
         Ok(payload) => {
-            logger::log_info("[CodeBuddy][IDE Token] 刷新 user_resource 成功");
+            logger::log_info("[CodeBuddy][IDE Token] 刷新额度成功");
             Some(payload)
         }
         Err(err) => {
@@ -821,7 +1096,12 @@ async fn refresh_payload_for_account_inner(
         })
         .or_else(|| account.payment_type.clone());
 
-    let mut combined_quota = serde_json::Map::new();
+    let mut combined_quota = account
+        .quota_raw
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     if let Some(d) = &dosage {
         combined_quota.insert("dosage".to_string(), d.clone());
     }
@@ -1047,18 +1327,53 @@ pub async fn build_payload_from_token(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CheckinStatusResponse {
+    // 官方响应可能是 snake_case 或 camelCase，两种都认。
+    #[serde(default, alias = "todayCheckedIn")]
     pub today_checked_in: bool,
+    // 缺省按 true：与「有 data 即活动可用」一致；显式 false 才视为关闭。
+    // （serde 对 bool 的 default 是 false，会导致缺字段时被误判 inactive）
+    #[serde(default = "default_checkin_active_true", alias = "Active")]
     pub active: bool,
+    #[serde(default, alias = "streakDays")]
     pub streak_days: i64,
+    #[serde(default, alias = "dailyCredit")]
     pub daily_credit: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "todayCredit",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub today_credit: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "nextStreakDay",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_streak_day: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "isStreakDay",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub is_streak_day: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "checkinDates",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checkin_dates: Option<Vec<String>>,
+    #[serde(
+        default,
+        alias = "streakBonusDays",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub streak_bonus_days: Option<i64>,
+    #[serde(
+        default,
+        alias = "streakBonusCredit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub streak_bonus_credit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1070,23 +1385,75 @@ pub struct CheckinResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reward: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streak_days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_streak_day: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_checkin_in: Option<i64>,
 }
 
+fn default_checkin_active_true() -> bool {
+    true
+}
+
 // 签到 API 函数
+// 官方 WorkBuddy CLI/Auth 使用 checkin-activity-status（Buddy 加油站）；
+// 旧 BackendProvider 注释为 checkin-status。优先 activity 接口，失败再回退。
 pub async fn get_checkin_status(
     access_token: &str,
     uid: Option<&str>,
     enterprise_id: Option<&str>,
     domain: Option<&str>,
 ) -> Result<CheckinStatusResponse, String> {
-    let client = build_client()?;
-    let url = format!("{}/v2/billing/meter/checkin-status", CODEBUDDY_API_ENDPOINT);
+    match fetch_checkin_status_from(
+        "/v2/billing/meter/checkin-activity-status",
+        access_token,
+        uid,
+        enterprise_id,
+        domain,
+    )
+    .await
+    {
+        Ok(status) => Ok(status),
+        Err(activity_err) => {
+            match fetch_checkin_status_from(
+                "/v2/billing/meter/checkin-status",
+                access_token,
+                uid,
+                enterprise_id,
+                domain,
+            )
+            .await
+            {
+                Ok(status) => Ok(status),
+                Err(legacy_err) => Err(format!(
+                    "查询签到状态失败: activity=({}) legacy=({})",
+                    activity_err, legacy_err
+                )),
+            }
+        }
+    }
+}
 
+async fn fetch_checkin_status_from(
+    path: &str,
+    access_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+) -> Result<CheckinStatusResponse, String> {
+    let client = build_client()?;
+    let url = format!("{}{}", CODEBUDDY_API_ENDPOINT, path);
+
+    // 与官方 buildHeaders(session) 对齐
     let mut req = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", access_token))
-        .header("Content-Type", "application/json");
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json(&json!({}));
 
     if let Some(u) = uid {
         req = req.header("X-User-Id", u);
@@ -1102,13 +1469,13 @@ pub async fn get_checkin_status(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 checkin-status 失败: {}", e))?;
+        .map_err(|e| format!("请求 {} 失败: {}", path, e))?;
 
     let status_code = resp.status();
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析 checkin-status 响应失败: {}", e))?;
+        .map_err(|e| format!("解析 {} 响应失败: {}", path, e))?;
 
     if !status_code.is_success() {
         let message = body
@@ -1117,33 +1484,111 @@ pub async fn get_checkin_status(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
         return Err(format!(
-            "请求 checkin-status 失败 (http={}): {}",
+            "请求 {} 失败 (http={}): {}",
+            path,
             status_code.as_u16(),
             message
         ));
     }
 
+    // 与官方 WorkBuddy 一致：仅 code === 0 视为成功
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code != 0 && code != 200 {
+    if code != 0 {
         let message = body
             .get("message")
             .or_else(|| body.get("msg"))
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
-        return Err(format!(
-            "请求 checkin-status 失败 (code={}): {}",
-            code, message
-        ));
+        return Err(format!("请求 {} 失败 (code={}): {}", path, code, message));
     }
 
     let data = body
         .get("data")
-        .ok_or_else(|| "checkin-status 响应缺少 data 字段".to_string())?;
+        .ok_or_else(|| format!("{} 响应缺少 data 字段", path))?;
 
-    let status: CheckinStatusResponse = serde_json::from_value(data.clone())
-        .map_err(|e| format!("解析 checkin-status data 失败: {}", e))?;
+    let status =
+        parse_checkin_status_data(data).map_err(|e| format!("解析 {} data 失败: {}", path, e))?;
 
     Ok(status)
+}
+
+fn json_bool(value: &Value, snake: &str, camel: &str) -> Option<bool> {
+    let raw = value.get(snake).or_else(|| value.get(camel))?;
+    if let Some(b) = raw.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = raw.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(s) = raw.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower == "true" || lower == "1" {
+            return Some(true);
+        }
+        if lower == "false" || lower == "0" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn json_i64(value: &Value, snake: &str, camel: &str) -> Option<i64> {
+    value
+        .get(snake)
+        .or_else(|| value.get(camel))
+        .and_then(|v| v.as_i64())
+}
+
+fn parse_checkin_status_data(data: &Value) -> Result<CheckinStatusResponse, String> {
+    // 先宽松读 bool（兼容 0/1），再走 serde，避免 active 缺省为 false
+    let today_checked_in = json_bool(data, "today_checked_in", "todayCheckedIn").unwrap_or(false);
+    let active = json_bool(data, "active", "Active").unwrap_or(true);
+
+    if let Ok(mut status) = serde_json::from_value::<CheckinStatusResponse>(data.clone()) {
+        // 覆盖可能被 serde default=false 误伤的 active
+        if data.get("active").is_none() && data.get("Active").is_none() {
+            status.active = true;
+        } else if let Some(a) = json_bool(data, "active", "Active") {
+            status.active = a;
+        }
+        if let Some(t) = json_bool(data, "today_checked_in", "todayCheckedIn") {
+            status.today_checked_in = t;
+        }
+        return Ok(status);
+    }
+
+    // 宽松解析：兼容字段命名差异，避免整段失败后前端仍显示「未签到」。
+    let streak_days = json_i64(data, "streak_days", "streakDays").unwrap_or(0);
+    let daily_credit = json_i64(data, "daily_credit", "dailyCredit").unwrap_or(0);
+    let today_credit = json_i64(data, "today_credit", "todayCredit");
+    let next_streak_day = json_i64(data, "next_streak_day", "nextStreakDay");
+    let is_streak_day = json_bool(data, "is_streak_day", "isStreakDay");
+    let streak_bonus_days = json_i64(data, "streak_bonus_days", "streakBonusDays");
+    let streak_bonus_credit = json_i64(data, "streak_bonus_credit", "streakBonusCredit");
+    let checkin_dates = data
+        .get("checkin_dates")
+        .or_else(|| data.get("checkinDates"))
+        .and_then(|v| {
+            v.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+        });
+
+    Ok(CheckinStatusResponse {
+        today_checked_in,
+        active,
+        streak_days,
+        daily_credit,
+        today_credit,
+        next_streak_day,
+        is_streak_day,
+        checkin_dates,
+        streak_bonus_days,
+        streak_bonus_credit,
+    })
 }
 
 pub async fn perform_checkin(
@@ -1158,6 +1603,7 @@ pub async fn perform_checkin(
     let mut req = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", access_token))
+        .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .json(&json!({}));
 
@@ -1204,12 +1650,16 @@ pub async fn perform_checkin(
         .unwrap_or("unknown error")
         .to_string();
 
-    // code != 0 时，API 返回业务错误（如已签到），包装为 success=false 返回给前端展示
-    if code != 0 && code != 200 {
+    // 与官方 WorkBuddy 一致：仅 code === 0 视为成功；
+    // code != 0 时为业务错误（如已签到），包装为 success=false 返回给前端展示
+    if code != 0 {
         return Ok(CheckinResponse {
             success: false,
             message: Some(api_msg),
             reward: None,
+            credit: None,
+            streak_days: None,
+            is_streak_day: None,
             next_checkin_in: None,
         });
     }
@@ -1230,6 +1680,15 @@ pub async fn perform_checkin(
 
     let reward = data.get("reward").cloned();
 
+    let credit = data
+        .get("credit")
+        .or_else(|| data.get("today_credit"))
+        .and_then(|v| v.as_i64());
+
+    let streak_days = data.get("streak_days").and_then(|v| v.as_i64());
+
+    let is_streak_day = data.get("is_streak_day").and_then(|v| v.as_bool());
+
     let next_checkin_in = data
         .get("nextCheckinIn")
         .or_else(|| data.get("next_checkin_in"))
@@ -1239,6 +1698,9 @@ pub async fn perform_checkin(
         success,
         message,
         reward,
+        credit,
+        streak_days,
+        is_streak_day,
         next_checkin_in,
     })
 }

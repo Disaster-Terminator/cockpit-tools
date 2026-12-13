@@ -1,8 +1,20 @@
+import { CLI_PATH_LABELS, isCliPathApp, readCliLaunchPath, saveCliLaunchPath, type CliPathApp } from './utils/cliLaunchPath';
+import { APP_PATH_LABELS, INSTANCE_START_COMMANDS, LAUNCH_ONLY_COMMANDS, isLaunchPathApp, readMissingLaunchPathApp, type LaunchPathApp } from './utils/appLaunchPath';
+import { useWorkbuddyAiAccountStore } from './stores/useWorkbuddyAiAccountStore';
+import { useZcodeAccountStore } from './stores/useZcodeAccountStore';
+import { useT3codeAccountStore } from './stores/useT3codeAccountStore';
+import { hydrateDurableUiSettings } from './utils/durableUiSettings';
+import { AppBackground } from './components/AppBackground';
+import { LinuxWindowTitlebar } from './components/layout/LinuxWindowTitlebar';
+import { CodexPathRecoveryDialog } from './components/codex/CodexPathRecoveryDialog';
+import { recoverLegacyCodexPath } from './utils/codexPathRecoveryEvents';
+import { listenSafely as listen, subscribeTauriEvent } from "./utils/tauriEventListener";
 import {
   Suspense,
   lazy,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -10,41 +22,72 @@ import {
 import './App.css';
 import { getVersion } from '@tauri-apps/api/app';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import { FileText, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { SideNav } from './components/layout/SideNav';
+import { BootReadyMarker, VisibleBootPage } from './components/BootReadyMarker';
 import { GlobalModal } from './components/GlobalModal';
+import { WindowsOperationDialog } from './components/WindowsOperationDialog';
+import { CodexSwitchProgressModal } from './components/CodexSwitchProgressModal';
+import { CodexCliDaemonNotice } from './components/CodexCliDaemonNotice';
+import { CodexInstanceLaunchProgressModal } from './components/CodexInstanceLaunchProgressModal';
+import { CodexPelicanHost } from './components/codex/pelican/CodexPelicanHost';
+import { AnnouncementHost } from './components/AnnouncementCenter';
+import { TopCenterPromoBanner } from './components/TopCenterPromoBanner';
 import type { QuickSettingsType } from './components/QuickSettingsPopover';
-import { Page } from './types/navigation';
+import { useMainWindowNavigation } from './hooks/useMainWindowNavigation';
+import { isPageAvailable, type Page } from './types/navigation';
+import { isTopPromoAdVisibleOnPage } from './utils/topPromoTargeting';
 import { useAutoRefresh } from './hooks/useAutoRefresh';
+import { listenForCodebuddyRateLimitQueries } from './utils/workbuddyLogLimits';
+import { useCodexQuotaSync } from './hooks/useCodexQuotaSync';
+import { useCodebuddyCnAccountSync } from './hooks/useCodebuddyCnAccountSync';
 import { useEasterEggTrigger } from './hooks/useEasterEggTrigger';
 import { useGlobalModal } from './hooks/useGlobalModal';
-import { changeLanguage, getCurrentLanguage, normalizeLanguage } from './i18n';
-import { useAccountStore } from './stores/useAccountStore';
+import { changeLanguage, getCurrentLanguage, normalizeLanguage, syncLanguage } from './i18n';
+import { refreshAfterAntigravityDeletion, useAccountStore } from './stores/useAccountStore';
 import { useCodexAccountStore } from './stores/useCodexAccountStore';
+import { useClaudeAccountStore } from './stores/useClaudeAccountStore';
 import { useGitHubCopilotAccountStore } from './stores/useGitHubCopilotAccountStore';
 import { useWindsurfAccountStore } from './stores/useWindsurfAccountStore';
 import { useKiroAccountStore } from './stores/useKiroAccountStore';
 import { useCursorAccountStore } from './stores/useCursorAccountStore';
-import { useGeminiAccountStore } from './stores/useGeminiAccountStore';
+import { useGrokAccountStore } from './stores/useGrokAccountStore';
 import { useCodebuddyAccountStore } from './stores/useCodebuddyAccountStore';
 import { useCodebuddyCnAccountStore } from './stores/useCodebuddyCnAccountStore';
+import { formatQoderError } from './utils/qoderErrors';
 import { useQoderAccountStore } from './stores/useQoderAccountStore';
+import { useQoderCnAccountStore } from './stores/useQoderCnAccountStore';
 import { useTraeAccountStore } from './stores/useTraeAccountStore';
 import { useWorkbuddyAccountStore } from './stores/useWorkbuddyAccountStore';
+import { useMinimaxCodeAccountStore } from './stores/useMinimaxCodeAccountStore';
+import { useGeminiAccountStore } from './stores/useGeminiAccountStore';
 import { useZedAccountStore } from './stores/useZedAccountStore';
 import { useSideNavLayoutStore } from './stores/useSideNavLayoutStore';
 import { usePlatformLayoutStore } from './stores/usePlatformLayoutStore';
+import { initializeClassicSidebar } from './utils/classicSidebarStartup';
+import { antigravityAppPathTarget, getAntigravityRuntimeTarget, normalizeAntigravityRuntimeTarget, resolveAntigravityStartupTarget, setAntigravityRuntimeTarget } from './utils/antigravityRuntimeTarget';
 import { useTopRightAdStore } from './stores/useTopRightAdStore';
+import { useSponsorStore } from './stores/useSponsorStore';
+import { useRemoteConfigStore } from './stores/useRemoteConfigStore';
 import type { UpdateCheckResult, UpdateInfo } from './components/UpdateNotification';
+import type {
+  VersionJumpInfo, UpdateRuntimeInfo, UpdateCheckSource,
+  LinuxUpdateProgressPayload, UpdateAction,
+} from './types/updater';
+import type { RemoteUpdatePromptMode } from './types/remoteConfig';
 import type { Update as UpdaterUpdate } from '@tauri-apps/plugin-updater';
-import { parseUpdaterReleaseNotes, resolveUpdaterDownloadUrl } from './utils/updaterReleaseNotes';
+import {
+  parseUpdaterReleaseNotes, resolveUpdaterDownloadUrl,
+} from './utils/updaterReleaseNotes';
+import { savePendingUpdateNotes } from './services/localUpdateNotes';
 import { FloatingCardWindow } from './pages/FloatingCardWindow';
+import { CodexWakeupConfirmation } from './components/CodexWakeupConfirmation';
+import { WakeupFailureAlert } from './components/WakeupFailureAlert';
+import { initWakeupNotificationListener } from './utils/wakeupNotificationListener';
 import {
   createUpdaterCanceledError,
   isRetryableUpdaterError,
@@ -54,14 +97,47 @@ import {
   UPDATE_CHECK_RETRY_DELAYS_MS,
   UPDATE_DOWNLOAD_RETRY_DELAYS_MS,
 } from './utils/updaterRetry';
-import { loadWakeupOfficialLsVersionMode } from './utils/wakeupOfficialLsVersion';
+import { initializeAntigravityWakeupState } from './services/antigravityWakeupStateService';
+import { UpdatePromptPolicy } from './utils/updatePromptPolicy';
+import { createUpdaterDownloadProgress } from './utils/updaterDownloadProgress';
 import {
   dispatchExternalProviderImportEvent,
   normalizeExternalProviderImportPayload,
   type ExternalProviderImportPayload,
 } from './utils/externalProviderImport';
 import { runAutoBackupCycle } from './services/scheduledBackupService';
+import {
+  hydrateUserMemory,
+  USER_MEMORY_FLAGS,
+} from './utils/userMemory';
+import {
+  getWorkbuddyAutoCheckinConfigAsync,
+  stageWorkbuddyAutoCheckinLegacyLogs,
+} from './services/workbuddyAutoCheckinService';
+import { getMinimaxCodeAutoCheckinConfigAsync } from './services/minimaxCodeAutoCheckinService';
+import { getTraeAutoCheckinConfigAsync } from './services/traeAutoCheckinService';
 import { prepareCodexLocalAccessForRestart } from './services/codexLocalAccessService';
+import { applyReducedMotion } from './utils/reducedMotion';
+import { initLocalTimeZone } from './utils/localTimeZone';
+import { isCodexInstanceAccountConflict } from './utils/codexInstanceLaunchConflict';
+import { resolveUpdateApplyFailureMessage, type UpdateApplyFailureStage } from './utils/updateApplyFailureMessage';
+import {
+  applyWebviewUiScale,
+  isUiScaleResetKey,
+  isUiScaleZoomInKey,
+  isUiScaleZoomOutKey,
+  normalizeUiScale,
+  stepUiScale,
+  UI_SCALE_DEFAULT,
+} from './utils/uiScale';
+import {
+  ACCOUNTS_CHANGED_EVENT, CURRENT_ACCOUNT_CHANGED_EVENT,
+  type AccountSyncEventPayload,
+  emitAccountsChanged,
+  emitActivePlatformFocus,
+  isAntigravityDeletionRefresh,
+  resolvePlatformIdFromPage,
+} from './utils/accountSyncEvents';
 
 const DashboardPage = lazy(() =>
   import('./pages/DashboardPage').then((module) => ({ default: module.DashboardPage })),
@@ -69,8 +145,20 @@ const DashboardPage = lazy(() =>
 const AccountsPage = lazy(() =>
   import('./pages/AccountsPage').then((module) => ({ default: module.AccountsPage })),
 );
+const GeminiDesktopPage = lazy(() => import('./pages/GeminiDesktopPage'));
+const AntigravityTokenUsagePage = lazy(() =>
+  import('./pages/AntigravityTokenUsagePage').then((module) => ({
+    default: module.AntigravityTokenUsagePage,
+  })),
+);
 const CodexAccountsPage = lazy(() =>
   import('./pages/CodexAccountsPage').then((module) => ({ default: module.CodexAccountsPage })),
+);
+const CodexApiServicePage = lazy(() =>
+  import('./pages/CodexApiServicePage').then((module) => ({ default: module.CodexApiServicePage })),
+);
+const ClaudeAccountsPage = lazy(() =>
+  import('./pages/ClaudeAccountsPage').then((module) => ({ default: module.ClaudeAccountsPage })),
 );
 const GitHubCopilotAccountsPage = lazy(() =>
   import('./pages/GitHubCopilotAccountsPage').then((module) => ({
@@ -86,8 +174,8 @@ const KiroAccountsPage = lazy(() =>
 const CursorAccountsPage = lazy(() =>
   import('./pages/CursorAccountsPage').then((module) => ({ default: module.CursorAccountsPage })),
 );
-const GeminiAccountsPage = lazy(() =>
-  import('./pages/GeminiAccountsPage').then((module) => ({ default: module.GeminiAccountsPage })),
+const GrokAccountsPage = lazy(() =>
+  import('./pages/GrokAccountsPage').then((module) => ({ default: module.GrokAccountsPage })),
 );
 const CodebuddyAccountsPage = lazy(() =>
   import('./pages/CodebuddyAccountsPage').then((module) => ({ default: module.CodebuddyAccountsPage })),
@@ -98,17 +186,30 @@ const CodebuddyCnAccountsPage = lazy(() =>
 const QoderAccountsPage = lazy(() =>
   import('./pages/QoderAccountsPage').then((module) => ({ default: module.QoderAccountsPage })),
 );
+const QoderCnAccountsPage = lazy(() =>
+  import('./pages/QoderCnAccountsPage').then((module) => ({ default: module.QoderCnAccountsPage })),
+);
+const ZcodeAccountsPage = lazy(() =>
+  import('./pages/ZcodeAccountsPage').then((module) => ({ default: module.ZcodeAccountsPage })),
+);
+const T3codeAccountsPage = lazy(() =>
+  import('./pages/T3codeAccountsPage').then((module) => ({ default: module.T3codeAccountsPage })),
+);
+const OrcaAccountsPage = lazy(() =>
+  import('./pages/OrcaAccountsPage').then((module) => ({ default: module.OrcaAccountsPage })),
+);
 const TraeAccountsPage = lazy(() =>
   import('./pages/TraeAccountsPage').then((module) => ({ default: module.TraeAccountsPage })),
 );
+const WorkbuddyAiAccountsPage = lazy(() => import('./pages/WorkbuddyAiAccountsPage').then(({ WorkbuddyAiAccountsPage }) => ({ default: WorkbuddyAiAccountsPage })));
 const WorkbuddyAccountsPage = lazy(() =>
   import('./pages/WorkbuddyAccountsPage').then((module) => ({ default: module.WorkbuddyAccountsPage })),
 );
+const MinimaxCodeAccountsPage = lazy(() =>
+  import('./pages/MinimaxCodeAccountsPage').then((module) => ({ default: module.MinimaxCodeAccountsPage })),
+);
 const ZedAccountsPage = lazy(() =>
   import('./pages/ZedAccountsPage').then((module) => ({ default: module.ZedAccountsPage })),
-);
-const FingerprintsPage = lazy(() =>
-  import('./pages/FingerprintsPage').then((module) => ({ default: module.FingerprintsPage })),
 );
 const WakeupTasksPage = lazy(() =>
   import('./pages/WakeupTasksPage').then((module) => ({ default: module.WakeupTasksPage })),
@@ -121,11 +222,15 @@ const WakeupVerificationPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })),
 );
+const ProxyManagementPage = lazy(() => import('./pages/ProxyManagementPage'));
 const TwoFactorAuthPage = lazy(() =>
   import('./pages/TwoFactorAuthPage').then((module) => ({ default: module.TwoFactorAuthPage })),
 );
 const ManualPage = lazy(() =>
   import('./pages/ManualPage').then((module) => ({ default: module.ManualPage })),
+);
+const ApiKeyFunPage = lazy(() =>
+  import('./pages/ApiKeyFunPage').then((module) => ({ default: module.ApiKeyFunPage })),
 );
 const InstancesPage = lazy(() =>
   import('./pages/InstancesPage').then((module) => ({ default: module.InstancesPage })),
@@ -151,51 +256,165 @@ const LogViewerModal = lazy(() =>
   import('./components/LogViewerModal').then((module) => ({ default: module.LogViewerModal })),
 );
 
+const ACTIVE_PAGE_STORAGE_KEY = 'agtools.active_page';
+const RENDERABLE_PAGE_VALUES: readonly Page[] = [
+  'dashboard',
+  'api-relay',
+  'overview',
+  'gemini-desktop',
+  'antigravity-usage',
+  'codex',
+  'claude',
+  'claude-cli',
+  'codex-api-service',
+  'github-copilot',
+  'windsurf',
+  'kiro',
+  'cursor',
+  'grok',
+  'codebuddy',
+  'codebuddy-cn',
+  'qoder',
+  'qoder-cn',
+  'zcode',
+  't3code',
+  'orca',
+  'trae',
+  'trae-solo',
+  'trae-cn',
+  'trae-solo-cn',
+  'workbuddy',
+  'workbuddy_ai',
+  'minimaxcode',
+  'zed',
+  'instances',
+  'wakeup',
+  'verification',
+  'proxy-management',
+  '2fa',
+  'manual',
+  'settings',
+];
+const RENDERABLE_PAGE_SET = new Set<string>(RENDERABLE_PAGE_VALUES.filter(isPageAvailable));
+
+function normalizeStoredActivePage(value: string | null): Page | null {
+  const normalized = value?.trim();
+  if (!normalized) {
+    return null;
+  }
+  return RENDERABLE_PAGE_SET.has(normalized) ? (normalized as Page) : null;
+}
+
+/** 启动页偏好：`last` 表示恢复上次页面，其它为具体 Page id */
+function normalizeStartupPagePreference(value: string | null | undefined): 'last' | Page {
+  if (resolveAntigravityStartupTarget(value)) return 'overview';
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized || normalized === 'last') {
+    return 'last';
+  }
+  return RENDERABLE_PAGE_SET.has(normalized) ? (normalized as Page) : 'last';
+}
 
 interface GeneralConfigTheme {
   theme: string;
+  theme_color?: string;
+  reduced_motion_enabled: boolean;
   ui_scale?: number;
 }
 
-interface GeneralConfig extends GeneralConfigTheme {
+interface GeneralConfigLanguage {
+  language: string;
+}
+
+interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   opencode_app_path: string;
   antigravity_app_path: string;
+  antigravity_legacy_app_path: string;
   codex_app_path: string;
   codex_launch_on_switch: boolean;
+  top_right_ad_visible?: boolean;
   vscode_app_path: string;
   windsurf_app_path: string;
   kiro_app_path: string;
   cursor_app_path: string;
+  claude_app_path: string;
+  claude_app_scan_roots: string;
   codebuddy_app_path: string;
   codebuddy_cn_app_path: string;
   qoder_app_path: string;
+  qoder_cn_app_path: string;
   trae_app_path: string;
+  trae_solo_app_path: string;
+  trae_cn_app_path: string;
+  trae_solo_cn_app_path: string;
+  trae_app_scan_roots: string;
+  trae_solo_app_scan_roots: string;
+  trae_cn_app_scan_roots: string;
+  trae_solo_cn_app_scan_roots: string;
+  workbuddy_app_path: string;
+  minimax_code_app_path: string;
+  workbuddy_ai_app_path: string;
+  zcode_app_path: string;
+  t3code_app_path: string;
+  orca_app_path: string;
+  minimax_code_auto_refresh_minutes: number;
+  minimax_code_region: string;
+  minimax_code_quota_alert_enabled: boolean;
+  minimax_code_quota_alert_threshold: number;
   zed_app_path: string;
 }
 
 type AppPathMissingDetail = {
-  app:
-    | 'antigravity'
-    | 'codex'
-    | 'vscode'
-    | 'windsurf'
-    | 'kiro'
-    | 'cursor'
-    | 'codebuddy'
-    | 'codebuddy_cn'
-    | 'qoder'
-    | 'trae'
-    | 'zed';
+  pathRuntimeTarget?: string;
+  invalidWorkbuddyPath?: string;
+  app: LaunchPathApp | CliPathApp;
+  resume?: () => Promise<void>;
+  cancel?: () => void;
   retry?:
-    | { kind: 'default' }
-    | { kind: 'instance'; instanceId?: string }
-    | { kind: 'switchAccount'; accountId?: string };
+    | { kind: 'configure' | 'cli'; runtimeTarget?: undefined }
+    | { kind: 'default'; runtimeTarget?: string }
+    | { kind: 'launchOnly'; runtimeTarget?: string; instanceId?: string }
+    | { kind: 'instance'; instanceId?: string; runtimeTarget?: string }
+    | { kind: 'switchAccount'; accountId?: string; runtimeTarget?: string; launch?: boolean }
+    | { kind: 'codexCommand'; command: 'switch_codex_account' | 'codex_local_access_activate'; args: Record<string, unknown>; runtimeTarget?: undefined; instanceId?: undefined; accountId?: undefined };
 };
 
-const WAKEUP_ENABLED_KEY = 'agtools.wakeup.enabled';
-const TASKS_STORAGE_KEY = 'agtools.wakeup.tasks';
-const WAKEUP_FORCE_DISABLE_MIGRATION_KEY = 'agtools.wakeup.migration.force_disable_0_8_14';
+type AppLaunchCandidate = {
+  target_type: string;
+  label: string;
+  target: string;
+  source: string;
+  supports_multi_instance: boolean;
+};
+
+function isClaudeWindowsAppLaunchTarget(value: string): boolean {
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.startsWith('shell:appsfolder\\') || trimmed.startsWith('shell:appsfolder/');
+}
+
+
+function isTraePlatformApp(app: string): app is 'trae' | 'trae_solo' | 'trae_cn' | 'trae_solo_cn' {
+  return app === 'trae' || app === 'trae_solo' || app === 'trae_cn' || app === 'trae_solo_cn';
+}
+
+type TraePlatformApp = 'trae' | 'trae_solo' | 'trae_cn' | 'trae_solo_cn';
+
+function getTraeAppPath(config: GeneralConfig, app: TraePlatformApp): string {
+  switch (app) {
+    case 'trae_solo':
+      return config.trae_solo_app_path;
+    case 'trae_cn':
+      return config.trae_cn_app_path;
+    case 'trae_solo_cn':
+      return config.trae_solo_cn_app_path;
+    case 'trae':
+    default:
+      return config.trae_app_path;
+  }
+}
+
 const TOP_RIGHT_AD_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const REMOTE_CONFIG_FALLBACK_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const EXTERNAL_IMPORT_DEDUPE_WINDOW_MS = 30 * 1000;
 
 type WakeupHistoryRecord = {
@@ -234,53 +453,26 @@ type QuotaAlertPayload = {
 type QuotaAlertPlatform =
   | 'antigravity'
   | 'codex'
+  | 'claude'
   | 'github_copilot'
   | 'windsurf'
   | 'kiro'
   | 'cursor'
-  | 'gemini'
+  | 'grok'
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'trae'
   | 'workbuddy'
+  | 'minimaxcode'
   | 'zed';
-type UpdateCheckSource = 'auto' | 'manual';
-type UpdateActionState = 'hidden' | 'available' | 'downloading' | 'installing' | 'ready';
-
-type UpdateRuntimeInfo = {
-  platform: string;
-  linux_install_kind: string;
-  linux_managed_install_supported: boolean;
-  updater_target?: string | null;
-};
-
-type LinuxUpdateProgressPhase =
-  | 'download_started'
-  | 'downloading'
-  | 'downloaded'
-  | 'auth_required'
-  | 'installing'
-  | 'completed';
-
-type LinuxUpdateProgressPayload = {
-  version: string;
-  phase: LinuxUpdateProgressPhase;
-  progress?: number | null;
-};
-
-type UpdateAction = {
-  state: UpdateActionState;
-  version: string | null;
-  progress: number;
-  requiresInstall: boolean;
-};
-
 function buildExternalImportDedupeKey(payload: {
   providerId: string;
   page: string;
   token: string;
   importUrl?: string | null;
+  apiBaseUrl?: string | null;
   minAppVersion?: string | null;
   rawUrl?: string | null;
 }): string {
@@ -289,6 +481,7 @@ function buildExternalImportDedupeKey(payload: {
     payload.page,
     payload.rawUrl ?? '',
     payload.importUrl ?? '',
+    payload.apiBaseUrl ?? '',
     payload.minAppVersion ?? '',
     payload.token,
   ].join('|');
@@ -325,6 +518,9 @@ function normalizeQuotaAlertPlatform(platform: string | undefined): QuotaAlertPl
   switch (platform) {
     case 'codex':
       return 'codex';
+    case 'claude':
+    case 'claude-cli':
+      return 'claude';
     case 'github_copilot':
       return 'github_copilot';
     case 'windsurf':
@@ -333,16 +529,26 @@ function normalizeQuotaAlertPlatform(platform: string | undefined): QuotaAlertPl
       return 'kiro';
     case 'cursor':
       return 'cursor';
-    case 'gemini':
-      return 'gemini';
+    case 'grok':
+      return 'grok';
     case 'codebuddy':
       return 'codebuddy';
     case 'codebuddy_cn':
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
+    case 'trae-solo':
+    case 'trae_solo':
+    case 'trae-cn':
+    case 'trae_cn':
+    case 'trae-solo-cn':
+    case 'trae_solo_cn':
       return 'trae';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -357,28 +563,34 @@ function getQuotaAlertPlatformLabel(
   switch (platform) {
     case 'codex':
       return t('nav.codex', 'Codex');
+    case 'claude':
+      return t('nav.claude', 'Claude');
     case 'github_copilot':
       return t('nav.githubCopilot', 'GitHub Copilot');
     case 'windsurf':
-      return 'Windsurf';
+      return 'Devin';
     case 'kiro':
       return 'Kiro';
     case 'cursor':
       return 'Cursor';
-    case 'gemini':
-      return 'Gemini Cli';
+    case 'grok':
+      return 'Grok CLI';
     case 'codebuddy':
       return 'CodeBuddy';
     case 'codebuddy_cn':
       return t('nav.codebuddyCn', 'CodeBuddy CN');
     case 'qoder':
       return t('nav.qoder', 'Qoder');
+    case 'qoder_cn':
+      return t('nav.qoderCn', 'Qoder CN');
     case 'trae':
       return t('nav.trae', 'Trae');
+    case 'minimaxcode':
+      return t('nav.minimaxcode', 'MiniMax Code');
     case 'zed':
       return t('nav.zed', 'Zed');
     default:
-      return t('nav.overview', 'Antigravity');
+      return t('nav.overview', 'Antigravity IDE');
   }
 }
 
@@ -386,6 +598,8 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
   switch (platform) {
     case 'codex':
       return 'codex';
+    case 'claude':
+      return 'claude';
     case 'github_copilot':
       return 'github-copilot';
     case 'windsurf':
@@ -394,18 +608,22 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
       return 'kiro';
     case 'cursor':
       return 'cursor';
-    case 'gemini':
-      return 'gemini';
+    case 'grok':
+      return 'grok';
     case 'codebuddy':
       return 'codebuddy';
     case 'codebuddy_cn':
       return 'codebuddy-cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder-cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
       return 'workbuddy';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -413,10 +631,14 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
   }
 }
 
-function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSettingsType {
+function getQuotaAlertQuickSettingsType(
+  platform: QuotaAlertPlatform,
+): QuickSettingsType {
   switch (platform) {
     case 'codex':
       return 'codex';
+    case 'claude':
+      return 'claude';
     case 'github_copilot':
       return 'github_copilot';
     case 'windsurf':
@@ -425,18 +647,22 @@ function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSett
       return 'kiro';
     case 'cursor':
       return 'cursor';
-    case 'gemini':
-      return 'gemini';
+    case 'grok':
+      return 'grok';
     case 'codebuddy':
       return 'codebuddy';
     case 'codebuddy_cn':
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
       return 'workbuddy';
+    case 'minimaxcode':
+      return 'minimaxcode';
     case 'zed':
       return 'zed';
     default:
@@ -476,38 +702,147 @@ function isWindowsPlatform(): boolean {
 
 function MainApp() {
   const { t } = useTranslation();
+  const isLinux = /^linux\b/i.test(navigator.platform);
   const sideNavLayoutMode = useSideNavLayoutStore((state) => state.mode);
-  const sideNavClassicCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
+  const savedSidebarCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
+  const toggleSavedSidebar = useSideNavLayoutStore((state) => state.toggleClassicCollapsed);
+  const [narrowWindow, setNarrowWindow] = useState(() => window.matchMedia('(max-width: 1040px)').matches);
+  const [narrowSidebarOverride, setNarrowSidebarOverride] = useState<boolean | null>(null);
+  const sideNavClassicCollapsed = narrowWindow ? narrowSidebarOverride ?? true : savedSidebarCollapsed;
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1040px)');
+    const update = () => {
+      setNarrowWindow(query.matches);
+      setNarrowSidebarOverride(null);
+    };
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+
+  const toggleSidebarCollapsed = () => {
+    if (narrowWindow) {
+      setNarrowSidebarOverride(!sideNavClassicCollapsed);
+    } else {
+      toggleSavedSidebar();
+    }
+  };
   const sideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.classicFirstSyncDone);
   const markSideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.markClassicFirstSyncDone);
   const syncSidebarEntriesFromDashboard = usePlatformLayoutStore((state) => state.syncSidebarEntriesFromDashboard);
-  const [page, setPage] = useState<Page>('dashboard');
+  const [page, setCurrentPage] = useState<Page>(() => {
+    try {
+      const saved = normalizeStoredActivePage(localStorage.getItem(ACTIVE_PAGE_STORAGE_KEY));
+      if (saved) {
+        return saved;
+      }
+      localStorage.removeItem(ACTIVE_PAGE_STORAGE_KEY);
+    } catch {}
+    return 'dashboard';
+  });
+  const applyStartupPreference = useCallback((preference?: string) => {
+    const preferred = normalizeStartupPagePreference(preference);
+    const antigravityTarget = resolveAntigravityStartupTarget(preference);
+    if (antigravityTarget) setAntigravityRuntimeTarget(antigravityTarget);
+    if (preferred !== 'last') setCurrentPage(preferred);
+  }, []);
+  const setPage = useMainWindowNavigation(setCurrentPage, applyStartupPreference);
+  const isCodexSuitePage = page === 'codex' || page === 'codex-api-service';
+  const [codexSuiteKeepAlive, setCodexSuiteKeepAlive] = useState(isCodexSuitePage);
+  const shouldMountCodexSuite = isCodexSuitePage || codexSuiteKeepAlive;
+
+  useEffect(() => {
+    if (isCodexSuitePage) {
+      setCodexSuiteKeepAlive(true);
+    }
+  }, [isCodexSuitePage]);
+
+  useEffect(() => {
+    const ensureMounted = () => setCodexSuiteKeepAlive(true);
+    window.addEventListener('codex-suite-ensure-mounted', ensureMounted);
+    return () => {
+      window.removeEventListener('codex-suite-ensure-mounted', ensureMounted);
+    };
+  }, []);
+
+  useEffect(() => {
+    void import('./services/mfaRecoveryService')
+      .then(({ startMfaRecovery }) => startMfaRecovery())
+      .then(() => import('./services/apiKeyFunVault'))
+      .then(({ initializeApiKeyFunVault }) => initializeApiKeyFunVault())
+      .catch(() => console.warn('[Storage] Could not initialize saved credentials'));
+    void hydrateUserMemory().then((memory) => {
+      const store = useSideNavLayoutStore.getState();
+      if (
+        memory.dismissed[USER_MEMORY_FLAGS.classicSwitchPrompt] ||
+        store.hideClassicSwitchPrompt
+      ) {
+        store.setHideClassicSwitchPrompt(true);
+      }
+    }).catch(error => console.warn('[User memory]', error));
+  }, []);
+
+  useEffect(() => {
+    try {
+      const normalized = normalizeStoredActivePage(page);
+      if (normalized) {
+        localStorage.setItem(ACTIVE_PAGE_STORAGE_KEY, normalized);
+      } else {
+        localStorage.removeItem(ACTIVE_PAGE_STORAGE_KEY);
+        setCurrentPage('dashboard');
+      }
+    } catch (e) {
+      console.warn('Failed to save active page to localStorage:', e);
+    }
+  }, [page]);
+
+  // 冷启动：根据用户配置自动恢复 Codex 代理接管状态
+  useEffect(() => {
+    void useCodexAccountStore.getState().restoreActiveTakeoverIfNeeded();
+  }, []);
+
+  // 主窗口切到某平台页（如 Grok）时，同步悬浮窗/菜单栏当前平台，避免一直停在默认 antigravity
+  useEffect(() => {
+    const platformId = resolvePlatformIdFromPage(page);
+    if (!platformId) {
+      return;
+    }
+    void emitActivePlatformFocus({
+      platformId,
+      page,
+      reason: 'main-window-page',
+    });
+  }, [page]);
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
   const [updateNotificationKey, setUpdateNotificationKey] = useState(0);
-  const [showCloseDialog, setShowCloseDialog] = useState(false);
+  const [closeDialogTrayVisible, setCloseDialogTrayVisible] = useState<boolean | null>(null);
   const [showLogViewer, setShowLogViewer] = useState(false);
   const [showPlatformLayoutModal, setShowPlatformLayoutModal] = useState(false);
   const [platformLayoutRequestedGroupId, setPlatformLayoutRequestedGroupId] = useState<string | null>(null);
   const [showBreakout, setShowBreakout] = useState(false);
   const [hasBreakoutSession, setHasBreakoutSession] = useState(false);
   const [appPathMissing, setAppPathMissing] = useState<AppPathMissingDetail | null>(null);
+  const appPathRequests = useRef<AppPathMissingDetail[]>([]);
+  const advanceAppPathRequest = () => {
+    appPathRequests.current.shift();
+    setAppPathMissing(appPathRequests.current[0] ?? null);
+  };
+  const antigravityRecoveryTarget = normalizeAntigravityRuntimeTarget(appPathMissing?.retry?.runtimeTarget);
+  const antigravityRecoveryApp = antigravityAppPathTarget(normalizeAntigravityRuntimeTarget(
+    appPathMissing?.pathRuntimeTarget ?? antigravityRecoveryTarget,
+  ));
   const [appPathSetting, setAppPathSetting] = useState(false);
   const [appPathDetecting, setAppPathDetecting] = useState(false);
   const [appPathDraft, setAppPathDraft] = useState('');
+  const [appLaunchCandidates, setAppLaunchCandidates] = useState<AppLaunchCandidate[]>([]);
   const [appPathActionError, setAppPathActionError] = useState('');
-  const [appPathCodexLaunchOnSwitch, setAppPathCodexLaunchOnSwitch] = useState(true);
-  const [appPathCodexLaunchSetting, setAppPathCodexLaunchSetting] = useState(false);
-  const [versionJumpInfo, setVersionJumpInfo] = useState<{
-    previous_version: string;
-    current_version: string;
-    release_notes: string;
-    release_notes_zh: string;
-  } | null>(null);
+  const [appPathScanError, setAppPathScanError] = useState('');
+  const [versionJumpInfo, setVersionJumpInfo] = useState<VersionJumpInfo | null>(null);
+  const [showVersionJumpNotification, setShowVersionJumpNotification] = useState(false);
   const [updateRuntimeInfo, setUpdateRuntimeInfo] = useState<UpdateRuntimeInfo | null>(null);
   const [updateRuntimeInfoLoaded, setUpdateRuntimeInfoLoaded] = useState(false);
   const [updateNotificationInfo, setUpdateNotificationInfo] = useState<UpdateInfo | null>(null);
   const [updateNotificationChecking, setUpdateNotificationChecking] = useState(false);
-  const [updateRemindersEnabled, setUpdateRemindersEnabled] = useState(true);
+  const [updateRemindersEnabled, setUpdateRemindersEnabled] = useState(false);
   const [updateSkipError, setUpdateSkipError] = useState('');
   const [silentUpdateVersion, setSilentUpdateVersion] = useState<string | null>(null);
   const [updateAction, setUpdateAction] = useState<UpdateAction>({
@@ -523,28 +858,31 @@ function MainApp() {
   const activeUpdateDownloadRef = useRef<UpdaterUpdate | null>(null);
   const updateCancelRequestedRef = useRef(false);
   const updateDownloadTaskIdRef = useRef(0);
-  const updateDownloadOwnerRef = useRef<'none' | 'shared' | 'silent'>('none');
+  const updateDownloadOwnerRef = useRef<'none' | 'shared'>('none');
+  const updateCheckInFlightRef = useRef(false);
   const updateCheckRequestIdRef = useRef(0);
+  const updatePromptPolicyRef = useRef(new UpdatePromptPolicy());
   const externalImportHandledAtRef = useRef<Map<string, number>>(new Map());
   const { showModal, closeModal } = useGlobalModal();
   const topRightAdState = useTopRightAdStore((state) => state.state);
   const fetchTopRightAdState = useTopRightAdStore((state) => state.fetchState);
+  const forceRefreshTopRightAdState = useTopRightAdStore((state) => state.forceRefreshState);
+  const sponsorModuleState = useSponsorStore((state) => state.state);
+  const fetchSponsorModuleState = useSponsorStore((state) => state.fetchState);
+  const sponsorModuleInitialized = useSponsorStore((state) => state.initialized);
+  const fetchRemoteConfigState = useRemoteConfigStore((state) => state.fetchState);
+  const sponsorEntryVisible = Boolean(sponsorModuleState.sponsorModule);
+  const [topRightAdVisible, setTopRightAdVisible] = useState(true);
+  const topRightAdVisibleRef = useRef<boolean | null>(null);
+  const visibleTopCenterPromoAds = useMemo(
+    () => topRightAdState.ads.filter((ad) => isTopPromoAdVisibleOnPage(ad, page)),
+    [page, topRightAdState.ads],
+  );
   const trayRefreshInFlightRef = useRef(false);
   const openPlatformLayoutModal = useCallback(() => {
     setPlatformLayoutRequestedGroupId(null);
     setShowPlatformLayoutModal(true);
   }, []);
-  const handleTopRightAdClick = useCallback(async () => {
-    const target = topRightAdState.ad?.ctaUrl?.trim();
-    if (!target || !/^https?:\/\//i.test(target)) {
-      return;
-    }
-    try {
-      await openUrl(target);
-    } catch {
-      window.open(target, '_blank', 'noopener,noreferrer');
-    }
-  }, [topRightAdState.ad?.ctaUrl]);
   const openBreakout = useCallback(() => {
     setHasBreakoutSession(true);
     setShowBreakout(true);
@@ -630,6 +968,7 @@ function MainApp() {
       autoImport: normalized.autoImport,
       tokenLength: normalized.token.length,
       hasImportUrl: Boolean(normalized.importUrl),
+      apiBaseUrl: normalized.apiBaseUrl ?? null,
       minAppVersion: normalized.minAppVersion ?? null,
       source: normalized.source ?? null,
     });
@@ -671,6 +1010,41 @@ function MainApp() {
   
   // 启用自动刷新 hook
   useAutoRefresh();
+  useCodexQuotaSync();
+  useCodebuddyCnAccountSync();
+  useEffect(listenForCodebuddyRateLimitQueries, []);
+
+  // 初始化唤醒通知监听器
+  useEffect(() => {
+    initWakeupNotificationListener();
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+
+    const syncLanguageFromConfig = async () => {
+      try {
+        const config = await invoke<GeneralConfigLanguage>('get_general_config');
+        const nextLanguage = await syncLanguage(config.language);
+        if (disposed) {
+          return;
+        }
+        window.dispatchEvent(
+          new CustomEvent('general-language-updated', { detail: { language: nextLanguage } }),
+        );
+      } catch (error) {
+        console.error('Failed to sync language config:', error);
+      }
+    };
+
+    void syncLanguageFromConfig();
+    void initLocalTimeZone();
+    window.addEventListener('config-updated', syncLanguageFromConfig);
+    return () => {
+      disposed = true;
+      window.removeEventListener('config-updated', syncLanguageFromConfig);
+    };
+  }, []);
 
   useEffect(() => {
     const handleRefreshShortcut = (event: KeyboardEvent) => {
@@ -693,35 +1067,222 @@ function MainApp() {
     };
   }, []);
 
+  // ⌘+/⌘-（Windows/Linux: Ctrl+/Ctrl-）步进界面缩放；⌘0 / Ctrl+0 重置。
+  useEffect(() => {
+    let disposed = false;
+    let currentScale = UI_SCALE_DEFAULT;
+    let saveTimer: number | null = null;
+    let pendingScale: number | null = null;
+    let saveQueue: Promise<void> = Promise.resolve();
+
+    const loadCurrentScale = async () => {
+      try {
+        const config = await invoke<{ ui_scale?: number }>('get_general_config');
+        if (disposed) return;
+        currentScale = normalizeUiScale(config.ui_scale);
+      } catch (error) {
+        console.error('Failed to load UI scale for shortcuts:', error);
+      }
+    };
+
+    const persistScale = (scale: number) => {
+      pendingScale = scale;
+      if (saveTimer !== null) {
+        window.clearTimeout(saveTimer);
+      }
+      saveTimer = window.setTimeout(() => {
+        saveTimer = null;
+        const toSave = pendingScale;
+        pendingScale = null;
+        if (toSave == null) return;
+        saveQueue = saveQueue
+          .catch(() => undefined)
+          .then(async () => {
+            if (disposed) return;
+            try {
+              await invoke('patch_general_config', {
+                updates: { ui_scale: toSave },
+              });
+              window.dispatchEvent(new Event('config-updated'));
+            } catch (error) {
+              console.error('Failed to save UI scale:', error);
+            }
+          });
+      }, 250);
+    };
+
+    const handleZoomShortcut = (event: KeyboardEvent) => {
+      const hasMainModifier = event.metaKey || event.ctrlKey;
+      if (!hasMainModifier || event.altKey) {
+        return;
+      }
+
+      const zoomIn = isUiScaleZoomInKey(event);
+      const zoomOut = isUiScaleZoomOutKey(event);
+      const reset = isUiScaleResetKey(event);
+      if (!zoomIn && !zoomOut && !reset) {
+        return;
+      }
+      // 重置不需要连发；放大缩小允许按住连按。
+      if (reset && event.repeat) {
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      const nextScale = reset
+        ? UI_SCALE_DEFAULT
+        : stepUiScale(currentScale, zoomIn ? 1 : -1);
+      if (nextScale === currentScale) {
+        return;
+      }
+      currentScale = nextScale;
+      void applyWebviewUiScale(nextScale).catch((error) => {
+        console.error('Failed to apply UI scale shortcut:', error);
+      });
+      persistScale(nextScale);
+    };
+
+    void loadCurrentScale();
+    window.addEventListener('keydown', handleZoomShortcut, true);
+    window.addEventListener('config-updated', loadCurrentScale);
+    return () => {
+      disposed = true;
+      window.removeEventListener('keydown', handleZoomShortcut, true);
+      window.removeEventListener('config-updated', loadCurrentScale);
+      if (saveTimer !== null) {
+        window.clearTimeout(saveTimer);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     void fetchTopRightAdState();
   }, [fetchTopRightAdState]);
 
   useEffect(() => {
+    let disposed = false;
+
+    const loadTopRightAdVisible = async () => {
+      try {
+        const config = await invoke<GeneralConfig>('get_general_config');
+        if (disposed) {
+          return;
+        }
+        const nextVisible = config.top_right_ad_visible ?? true;
+        const previousVisible = topRightAdVisibleRef.current;
+        topRightAdVisibleRef.current = nextVisible;
+        setTopRightAdVisible(nextVisible);
+        if (previousVisible === false && nextVisible) {
+          void forceRefreshTopRightAdState();
+        }
+      } catch (error) {
+        if (disposed) {
+          return;
+        }
+        console.error('Failed to load top-right ad visibility config:', error);
+        topRightAdVisibleRef.current = true;
+        setTopRightAdVisible(true);
+      }
+    };
+
+    void loadTopRightAdVisible();
+    window.addEventListener('config-updated', loadTopRightAdVisible);
+    return () => {
+      disposed = true;
+      window.removeEventListener('config-updated', loadTopRightAdVisible);
+    };
+  }, [forceRefreshTopRightAdState]);
+
+  useEffect(() => {
+    void fetchSponsorModuleState();
+  }, [fetchSponsorModuleState]);
+
+  useEffect(() => {
+    let disposed = false;
+    let timer: number | null = null;
+
+    const scheduleNextRefresh = (delayMs: number) => {
+      if (disposed) return;
+      const normalizedDelay = Number.isFinite(delayMs) && delayMs >= 60_000
+        ? delayMs
+        : REMOTE_CONFIG_FALLBACK_REFRESH_INTERVAL_MS;
+      timer = window.setTimeout(() => {
+        void refresh(false);
+      }, normalizedDelay);
+    };
+
+    const refresh = async (force: boolean) => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      const state = await fetchRemoteConfigState(force);
+      scheduleNextRefresh(state.refreshIntervalMs);
+    };
+
+    void refresh(true);
+
+    return () => {
+      disposed = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [fetchRemoteConfigState]);
+
+  useEffect(() => {
     const intervalId = window.setInterval(() => {
       void fetchTopRightAdState();
+      void fetchSponsorModuleState();
     }, TOP_RIGHT_AD_REFRESH_INTERVAL_MS);
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [fetchTopRightAdState]);
+  }, [fetchSponsorModuleState, fetchTopRightAdState]);
 
   useEffect(() => {
     const handleLanguageChanged = () => {
       void fetchTopRightAdState();
+      void fetchSponsorModuleState();
     };
     window.addEventListener('general-language-updated', handleLanguageChanged);
     return () => {
       window.removeEventListener('general-language-updated', handleLanguageChanged);
     };
-  }, [fetchTopRightAdState]);
+  }, [fetchSponsorModuleState, fetchTopRightAdState]);
+
+  useEffect(() => {
+    const handleSponsorRoutesUpdated = () => {
+      void useCodexAccountStore.getState().fetchAccounts();
+      void useClaudeAccountStore.getState().fetchAccounts();
+    };
+    window.addEventListener('sponsor-routes-updated', handleSponsorRoutesUpdated);
+    return () => {
+      window.removeEventListener('sponsor-routes-updated', handleSponsorRoutesUpdated);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (sponsorModuleInitialized && page === 'api-relay' && !sponsorEntryVisible) {
+      setCurrentPage('dashboard');
+    }
+  }, [page, sponsorEntryVisible, sponsorModuleInitialized]);
 
   useEffect(() => {
     if (sideNavLayoutMode !== 'classic' || sideNavClassicFirstSyncDone) {
       return;
     }
-    syncSidebarEntriesFromDashboard();
-    markSideNavClassicFirstSyncDone();
+    let current = true;
+    void hydrateDurableUiSettings().then(() => initializeClassicSidebar({
+      isCurrent: () => current
+        && useSideNavLayoutStore.getState().mode === 'classic'
+        && !useSideNavLayoutStore.getState().classicFirstSyncDone,
+      initialize: syncSidebarEntriesFromDashboard,
+      markInitialized: markSideNavClassicFirstSyncDone,
+    })).catch(error => console.warn('[Sidebar] failed to read saved preferences:', error));
+    return () => { current = false; };
   }, [
     sideNavLayoutMode,
     sideNavClassicFirstSyncDone,
@@ -729,16 +1290,22 @@ function MainApp() {
     markSideNavClassicFirstSyncDone,
   ]);
 
-  const openUpdateNotification = useCallback((source: UpdateCheckSource) => {
-    if (source === 'manual') {
-      window.dispatchEvent(new CustomEvent('update-check-started', { detail: { source } }));
-    }
+  const openUpdateNotificationDetails = useCallback((source: UpdateCheckSource = 'manual') => {
+    if (source === 'manual') updatePromptPolicyRef.current.openManual();
     setUpdateSkipError('');
     setUpdateNotificationKey(Date.now());
     setShowUpdateNotification(true);
   }, []);
 
+  const openUpdateNotification = useCallback((source: UpdateCheckSource) => {
+    if (source === 'manual') {
+      window.dispatchEvent(new CustomEvent('update-check-started', { detail: { source } }));
+    }
+    openUpdateNotificationDetails();
+  }, [openUpdateNotificationDetails]);
+
   const closeUpdateNotification = useCallback(() => {
+    updatePromptPolicyRef.current.close();
     setShowUpdateNotification(false);
     setUpdateSkipError('');
     if (updateAction.state === 'hidden') {
@@ -753,6 +1320,28 @@ function MainApp() {
     void invoke('update_log', { level, message }).catch(() => {});
   }, []);
 
+  const openAutomaticUpdatePrompt = useCallback((
+    version: string,
+    mode: RemoteUpdatePromptMode,
+  ) => {
+    if (!updatePromptPolicyRef.current.openAutomatic(version, mode)) {
+      return false;
+    }
+    openUpdateNotificationDetails('auto');
+    writeUpdateLog('info', `远端更新策略已自动打开更新弹框: version=${version}`);
+    return true;
+  }, [openUpdateNotificationDetails, writeUpdateLog]);
+
+  const applyUpdateReminderPreference = useCallback((enabled: boolean, revision?: number) => {
+    const policy = updatePromptPolicyRef.current;
+    if (!policy.applyPreference(enabled, revision)) return;
+    setUpdateRemindersEnabled(policy.enabled);
+    if (policy.shouldCloseAutomaticPrompt()) {
+      policy.close();
+      setShowUpdateNotification(false);
+    }
+  }, []);
+
   const prepareCodexLocalAccessBeforeRelaunch = useCallback(async () => {
     setUpdateRetryStatus(
       t('update_notification.stoppingApiService', '正在关闭 API 服务...'),
@@ -764,15 +1353,22 @@ function MainApp() {
         `应用重启前已关闭 Codex API 服务监听: enabled=${Boolean(state.collection?.enabled)}, running=${state.running}`,
       );
     } catch (error) {
+      const compactError = sanitizeUpdaterErrorMessage(error);
       writeUpdateLog(
         'warn',
-        `应用重启前关闭 Codex API 服务监听失败，继续重启: error=${sanitizeUpdaterErrorMessage(error)}`,
+        `应用重启前关闭 Codex API 服务监听失败，将继续重启: error=${compactError}`,
+      );
+      setUpdateRetryStatus(
+        t(
+          'update_notification.stopApiServiceFailedContinue',
+          'API 服务未正常关闭，将继续重启...',
+        ),
       );
     }
   }, [t, writeUpdateLog]);
 
   const restoreCodexLocalAccessAfterRelaunchFailure = useCallback(async () => {
-    await invoke('codex_local_access_get_state').catch((error) => {
+    await invoke('codex_local_access_resume_after_failed_update').catch((error) => {
       writeUpdateLog(
         'warn',
         `应用重启失败后恢复 Codex API 服务状态失败: error=${sanitizeUpdaterErrorMessage(error)}`,
@@ -787,8 +1383,7 @@ function MainApp() {
       current_version: currentVersion,
       latest_version: update.version,
       download_url: resolveUpdaterDownloadUrl(update.version, update.rawJson),
-      release_notes: releaseNotes,
-      release_notes_zh: releaseNotesZh,
+      release_notes: releaseNotes, release_notes_zh: releaseNotesZh,
     };
   }, []);
 
@@ -865,6 +1460,7 @@ function MainApp() {
 
   useEffect(() => {
     let cancelled = false;
+    const preferenceRevision = updatePromptPolicyRef.current.revision;
     invoke<{
       auto_check?: boolean;
       check_interval_hours?: number;
@@ -877,35 +1473,32 @@ function MainApp() {
         if (cancelled) {
           return;
         }
-        setUpdateRemindersEnabled(settings?.remind_on_update ?? true);
+        applyUpdateReminderPreference(settings?.remind_on_update ?? true, preferenceRevision);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyUpdateReminderPreference]);
 
   useEffect(() => {
     const handleUpdateReminderChanged = (event: Event) => {
       const detail = (event as CustomEvent<{ enabled?: boolean }>).detail;
       if (typeof detail?.enabled === 'boolean') {
-        setUpdateRemindersEnabled(detail.enabled);
+        applyUpdateReminderPreference(detail.enabled);
       }
     };
     window.addEventListener('update-reminder-changed', handleUpdateReminderChanged as EventListener);
     return () => {
       window.removeEventListener('update-reminder-changed', handleUpdateReminderChanged as EventListener);
     };
-  }, []);
+  }, [applyUpdateReminderPreference]);
 
   const isLinuxManagedUpdate = updateRuntimeInfo?.platform === 'linux'
     && updateRuntimeInfo.linux_managed_install_supported;
 
   const getUpdaterCheckTarget = useCallback((): string | undefined => {
-    if (updateRuntimeInfo?.platform !== 'windows') {
-      return undefined;
-    }
-    if (typeof updateRuntimeInfo.updater_target !== 'string') {
+    if (typeof updateRuntimeInfo?.updater_target !== 'string') {
       return undefined;
     }
 
@@ -988,6 +1581,7 @@ function MainApp() {
       if (updateCheckRequestIdRef.current !== requestId) {
         return;
       }
+      updatePromptPolicyRef.current.close();
       setShowUpdateNotification(false);
       setUpdateNotificationInfo(null);
       handleUpdateCheckResult({
@@ -1005,6 +1599,7 @@ function MainApp() {
         'warn',
         `交互式更新检查失败，关闭弹窗: error=${sanitizeUpdaterErrorMessage(error)}`,
       );
+      updatePromptPolicyRef.current.close();
       setShowUpdateNotification(false);
       setUpdateNotificationInfo(null);
       handleUpdateCheckResult({
@@ -1032,42 +1627,64 @@ function MainApp() {
     const shouldInstall = updateAction.state === 'ready'
       ? updateAction.requiresInstall
       : Boolean(pendingSilentUpdateRef.current);
+    let failureStage: UpdateApplyFailureStage = 'prepare';
     try {
       writeUpdateLog(
         'info',
         `用户点击立即重启应用更新: version=${targetVersion || 'unknown'}, install_before_restart=${shouldInstall}`,
       );
+      setUpdateRetryStatus(
+        t('update_notification.stoppingApiService', '正在关闭 API 服务...'),
+      );
+      setUpdateDownloadError('');
+      setUpdateErrorDetails('');
+      await prepareCodexLocalAccessBeforeRelaunch();
+      failureStage = 'install';
       const pendingUpdate = pendingSilentUpdateRef.current;
       if (shouldInstall && pendingUpdate) {
         await pendingUpdate.install();
       }
       if (pendingUpdate) {
-        await pendingUpdate.close();
+        await pendingUpdate.close().catch(() => {});
         pendingSilentUpdateRef.current = null;
       }
-      await prepareCodexLocalAccessBeforeRelaunch();
       setSilentUpdateVersion(null);
       setUpdateRetryStatus('');
       setUpdateDownloadError('');
       setUpdateErrorDetails('');
       setUpdateAction({
-        state: 'hidden',
-        version: null,
-        progress: 0,
-        requiresInstall: true,
+        state: 'ready',
+        version: targetVersion || null,
+        progress: 100,
+        requiresInstall: false,
       });
-      const { relaunch } = await import('@tauri-apps/plugin-process');
-      await relaunch();
+      failureStage = 'relaunch';
+      await invoke('relaunch_after_update');
     } catch (error) {
-      await restoreCodexLocalAccessAfterRelaunchFailure();
       console.error('[App] Failed to apply pending update:', error);
-      writeUpdateLog('error', `用户手动应用更新失败: error=${sanitizeUpdaterErrorMessage(error)}`);
+      const compactError = sanitizeUpdaterErrorMessage(error);
+      const errorMessage = resolveUpdateApplyFailureMessage(
+        t,
+        failureStage,
+        updateRuntimeInfo?.macos_translocated === true,
+      );
+      setUpdateRetryStatus('');
+      setUpdateDownloadError(errorMessage);
+      setUpdateErrorDetails(compactError);
+      writeUpdateLog(
+        'error',
+        `用户手动应用更新失败: stage=${failureStage}, error=${compactError}`,
+      );
+      await restoreCodexLocalAccessAfterRelaunchFailure();
+      throw error;
     }
   }, [
     prepareCodexLocalAccessBeforeRelaunch,
     restoreCodexLocalAccessAfterRelaunchFailure,
     silentUpdateVersion,
     updateAction,
+    updateRuntimeInfo,
+    t,
     writeUpdateLog,
   ]);
 
@@ -1105,12 +1722,12 @@ function MainApp() {
       setUpdateDownloadError('');
       setUpdateErrorDetails('');
 
+      let relaunchStage: 'prepare' | 'relaunch' = 'prepare';
       try {
         await prepareCodexLocalAccessBeforeRelaunch();
-        const { relaunch } = await import('@tauri-apps/plugin-process');
-        await relaunch();
+        relaunchStage = 'relaunch';
+        await invoke('relaunch_after_update');
       } catch (error) {
-        await restoreCodexLocalAccessAfterRelaunchFailure();
         const compactError = sanitizeUpdaterErrorMessage(error);
         console.error('[App] Linux managed update installed but relaunch failed:', error);
         writeUpdateLog(
@@ -1119,9 +1736,12 @@ function MainApp() {
         );
         setUpdateRetryStatus('');
         setUpdateDownloadError(
-          t('update_notification.restartRequiredAfterInstall', '更新已安装，请手动重启应用完成切换。'),
+          relaunchStage === 'prepare'
+            ? t('update_notification.stopApiServiceFailed', '无法关闭 API 服务，请先停用后重试。')
+            : t('update_notification.restartRequiredAfterInstall', '更新已安装，请手动重启应用完成切换。'),
         );
         setUpdateErrorDetails(compactError);
+        await restoreCodexLocalAccessAfterRelaunchFailure();
       }
     } catch (error) {
       console.error('[App] Linux managed update failed:', error);
@@ -1148,9 +1768,18 @@ function MainApp() {
     writeUpdateLog,
   ]);
 
-  const runSharedUpdateDownload = useCallback(async (expectedVersion: string) => {
-    const taskId = Date.now();
-    updateDownloadTaskIdRef.current = taskId;
+  const runSharedUpdateDownload = useCallback(async (
+    expectedVersion: string,
+    initialUpdate?: UpdaterUpdate,
+  ) => {
+    if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) {
+      if (initialUpdate !== activeUpdateDownloadRef.current && initialUpdate !== pendingSilentUpdateRef.current) {
+        await closeUpdaterHandle(initialUpdate);
+      }
+      writeUpdateLog('info', `复用已有更新任务，跳过重复下载: version=${expectedVersion}`);
+      return;
+    }
+    const taskId = ++updateDownloadTaskIdRef.current;
     updateCancelRequestedRef.current = false;
     updateDownloadOwnerRef.current = 'shared';
     setUpdateRetryStatus('');
@@ -1174,63 +1803,35 @@ function MainApp() {
           }
 
           let candidate: UpdaterUpdate | null = null;
+          let acceptingProgress = true;
           try {
-            candidate = await runUpdaterCheck();
+            candidate = attempt === 1 && initialUpdate ? initialUpdate : await runUpdaterCheck();
             if (!candidate) {
               throw new Error('No update available from updater plugin');
+            }
+            if (updateCancelRequestedRef.current || updateDownloadTaskIdRef.current !== taskId) {
+              throw createUpdaterCanceledError();
             }
             activeUpdateDownloadRef.current = candidate;
 
             const candidateVersion = candidate.version;
-            const { releaseNotes, releaseNotesZh } = parseUpdaterReleaseNotes(candidate.body);
-            await invoke('save_pending_update_notes', {
-              version: candidateVersion,
-              releaseNotes,
-              releaseNotesZh,
-            }).catch((error) => {
-              console.error('[App] Failed to cache shared update notes:', error);
-              writeUpdateLog(
-                'warn',
-                `缓存统一更新说明失败: version=${candidateVersion}, error=${sanitizeUpdaterErrorMessage(error)}`,
-              );
-            });
-
-            let downloaded = 0;
-            let contentLength = 0;
+            savePendingUpdateNotes(candidateVersion, candidate.body);
+            const trackProgress = createUpdaterDownloadProgress();
             await candidate.download((event) => {
-              if (updateCancelRequestedRef.current || updateDownloadTaskIdRef.current !== taskId) {
-                throw createUpdaterCanceledError();
+              if (!acceptingProgress || updateCancelRequestedRef.current
+                || updateDownloadTaskIdRef.current !== taskId
+                || activeUpdateDownloadRef.current !== candidate) {
+                return;
               }
+              const progress = trackProgress(event);
               setUpdateAction((prev) => {
-                if (prev.state !== 'downloading') {
+                if (!acceptingProgress || prev.state !== 'downloading' || updateDownloadTaskIdRef.current !== taskId) {
                   return prev;
                 }
-
-                if (event.event === 'Started') {
-                  contentLength = event.data.contentLength ?? 0;
-                  return {
-                    ...prev,
-                    version: candidateVersion,
-                    progress: 0,
-                  };
-                }
-
-                if (event.event === 'Progress') {
-                  downloaded += event.data.chunkLength;
-                  const nextProgress = contentLength > 0
-                    ? Math.min(100, Math.round((downloaded / contentLength) * 100))
-                    : Math.min(95, prev.progress + 1);
-                  return {
-                    ...prev,
-                    version: candidateVersion,
-                    progress: nextProgress,
-                  };
-                }
-
                 return {
                   ...prev,
                   version: candidateVersion,
-                  progress: 100,
+                  progress,
                 };
               });
             });
@@ -1241,6 +1842,7 @@ function MainApp() {
 
             return candidate;
           } catch (error) {
+            acceptingProgress = false;
             if (candidate) {
               await closeUpdaterHandle(candidate);
             }
@@ -1254,6 +1856,9 @@ function MainApp() {
           delaysMs: UPDATE_DOWNLOAD_RETRY_DELAYS_MS,
           shouldRetry: isRetryableUpdaterError,
           onRetry: ({ retryIndex, totalRetries, delayMs, error }) => {
+            if (updateCancelRequestedRef.current || updateDownloadTaskIdRef.current !== taskId) {
+              throw createUpdaterCanceledError();
+            }
             const compactError = sanitizeUpdaterErrorMessage(error);
             setUpdateRetryStatus(
               t('update_notification.downloadRetrying', {
@@ -1266,7 +1871,7 @@ function MainApp() {
               `统一更新下载失败，准备重试(${retryIndex}/${totalRetries})，delay=${delayMs}ms，error=${compactError}`,
             );
             setUpdateAction((prev) => {
-              if (prev.state !== 'downloading') {
+              if (prev.state !== 'downloading' || updateDownloadTaskIdRef.current !== taskId) {
                 return prev;
               }
               return {
@@ -1302,6 +1907,7 @@ function MainApp() {
     } catch (error) {
       if (isUpdaterCanceledError(error) || updateCancelRequestedRef.current || updateDownloadTaskIdRef.current !== taskId) {
         writeUpdateLog('info', `统一更新下载已取消: version=${expectedVersion}`);
+        if (updateDownloadTaskIdRef.current !== taskId) return;
         setUpdateRetryStatus(t('update_notification.updateCancelled', '已取消更新'));
         setUpdateDownloadError('');
         setUpdateErrorDetails('');
@@ -1372,9 +1978,10 @@ function MainApp() {
     writeUpdateLog('info', `用户取消统一更新下载: version=${version || 'unknown'}`);
   }, [closeUpdaterHandle, updateAction.state, updateAction.version, writeUpdateLog]);
 
-  const handleQuickUpdateActionClick = useCallback(async () => {
+  const handleUpdatePrimaryAction = useCallback(async () => {
+    updatePromptPolicyRef.current.openManual();
     if (updateAction.state === 'downloading') {
-      setShowUpdateNotification(true);
+      openUpdateNotificationDetails();
       return;
     }
     if (updateAction.state === 'installing') {
@@ -1382,7 +1989,13 @@ function MainApp() {
     }
 
     if (updateAction.state === 'ready') {
-      await handleApplyPendingUpdate();
+      try {
+        await handleApplyPendingUpdate();
+      } catch (error) {
+        console.error('[App] Update restart failed:', error);
+        writeUpdateLog('error', `更新重启失败: error=${sanitizeUpdaterErrorMessage(error)}`);
+        openUpdateNotificationDetails();
+      }
       return;
     }
 
@@ -1398,19 +2011,47 @@ function MainApp() {
         await runSharedUpdateDownload(expectedVersion);
       }
     } catch (error) {
-      console.error('[App] Quick update download failed:', error);
-      writeUpdateLog('error', `侧边栏更新失败: error=${sanitizeUpdaterErrorMessage(error)}`);
-      openUpdateNotification('manual');
+      console.error('[App] Update download failed:', error);
+      writeUpdateLog('error', `更新下载失败: error=${sanitizeUpdaterErrorMessage(error)}`);
+      openUpdateNotificationDetails();
     }
   }, [
     handleApplyPendingUpdate,
     isLinuxManagedUpdate,
-    openUpdateNotification,
+    openUpdateNotificationDetails,
     runLinuxManagedUpdate,
     runSharedUpdateDownload,
     updateAction,
     writeUpdateLog,
   ]);
+
+  const handleQuickUpdateActionClick = useCallback(() => {
+    const shouldOpenUpdateDetails = updateAction.state !== 'hidden'
+      && (
+        updateRemindersEnabled
+        || updateAction.state === 'downloading'
+        || updateAction.state === 'installing'
+        || updateAction.state === 'ready'
+      );
+
+    if (!shouldOpenUpdateDetails) {
+      if (versionJumpInfo) {
+        (
+          window as Window & {
+            __agtoolsVersionJumpModalRequestedAt?: number;
+          }
+        ).__agtoolsVersionJumpModalRequestedAt = performance.now();
+        setShowVersionJumpNotification(true);
+      }
+      return;
+    }
+
+    if (updateAction.state === 'installing') {
+      return;
+    }
+
+    openUpdateNotificationDetails();
+  }, [openUpdateNotificationDetails, updateAction.state, updateRemindersEnabled, versionJumpInfo]);
 
   const handleSkipUpdateVersion = useCallback(async () => {
     const targetVersion = updateNotificationInfo?.latest_version;
@@ -1419,17 +2060,7 @@ function MainApp() {
     }
     setUpdateSkipError('');
     try {
-      const settings = await invoke<{
-        auto_check?: boolean;
-        check_interval_hours?: number;
-        auto_install?: boolean;
-        last_run_version?: string;
-        remind_on_update?: boolean;
-        skipped_version?: string;
-      }>('get_update_settings');
-      await invoke('save_update_settings', {
-        settings: { ...settings, skipped_version: targetVersion },
-      });
+      await invoke('patch_update_settings', { skippedVersion: targetVersion });
       const pendingUpdate = pendingSilentUpdateRef.current;
       if (pendingUpdate && pendingUpdate.version === targetVersion) {
         await closeUpdaterHandle(pendingUpdate);
@@ -1450,6 +2081,7 @@ function MainApp() {
         }
         return prev;
       });
+      updatePromptPolicyRef.current.close();
       setShowUpdateNotification(false);
       setUpdateNotificationInfo(null);
       setUpdateRetryStatus('');
@@ -1498,6 +2130,7 @@ function MainApp() {
 
   useEffect(() => {
     let cleanup: (() => void) | null = null;
+    let disposed = false;
 
     const applyTheme = (newTheme: string) => {
       if (newTheme === 'system') {
@@ -1509,10 +2142,8 @@ function MainApp() {
     };
 
     const applyUiScale = async (rawScale?: number) => {
-      const scale = typeof rawScale === 'number' && Number.isFinite(rawScale) ? rawScale : 1;
-      const normalizedScale = Math.min(2, Math.max(0.8, scale));
       try {
-        await getCurrentWebview().setZoom(normalizedScale);
+        await applyWebviewUiScale(rawScale);
       } catch (error) {
         console.error('Failed to apply UI scale:', error);
       }
@@ -1537,11 +2168,25 @@ function MainApp() {
       };
     };
 
-    const initTheme = async () => {
+    const syncVisualConfig = async () => {
       try {
         const config = await invoke<GeneralConfigTheme>('get_general_config');
+        if (disposed) {
+          return;
+        }
         applyTheme(config.theme);
+        try {
+          document.documentElement.setAttribute(
+            'data-theme-color',
+            (config.theme_color || 'default').trim() || 'default',
+          );
+        } catch {
+          /* ignore */
+        }
+        applyReducedMotion(config.reduced_motion_enabled);
         void applyUiScale(config.ui_scale);
+        cleanup?.();
+        cleanup = null;
         if (config.theme === 'system') {
           cleanup = watchSystemTheme();
         }
@@ -1550,39 +2195,20 @@ function MainApp() {
       }
     };
 
-    initTheme();
+    void syncVisualConfig();
+    window.addEventListener('config-updated', syncVisualConfig);
 
     return () => {
-      if (cleanup) {
-        cleanup();
-      }
+      disposed = true;
+      window.removeEventListener('config-updated', syncVisualConfig);
+      cleanup?.();
     };
   }, []);
 
   useEffect(() => {
-    const syncWakeupStateOnStartup = async () => {
-      let officialLsVersionMode = loadWakeupOfficialLsVersionMode();
-      try {
-        // 一次性迁移：升级到该版本后先将唤醒总开关置为关闭，用户仍可手动再开启
-        if (localStorage.getItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY) !== '1') {
-          localStorage.setItem(WAKEUP_ENABLED_KEY, 'false');
-          localStorage.setItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY, '1');
-        }
-        const enabled = localStorage.getItem(WAKEUP_ENABLED_KEY) === 'true';
-        const tasksRaw = localStorage.getItem(TASKS_STORAGE_KEY);
-        const tasks = tasksRaw ? JSON.parse(tasksRaw) : [];
-        officialLsVersionMode = loadWakeupOfficialLsVersionMode();
-        await invoke('wakeup_sync_state', {
-          enabled,
-          tasks,
-          officialLsVersionMode,
-          runStartupTasks: true,
-        });
-      } catch (error) {
-        console.error('唤醒任务状态同步失败:', error);
-      }
-    };
-    void syncWakeupStateOnStartup();
+    void initializeAntigravityWakeupState().catch((error) => {
+      console.error('唤醒任务状态初始化失败:', error);
+    });
   }, []);
 
   useEffect(() => {
@@ -1623,6 +2249,14 @@ function MainApp() {
     };
   }, []);
 
+  // 启动时把可读的旧 WebView 签到配置交给后台调度器。
+  useEffect(() => {
+    void getWorkbuddyAutoCheckinConfigAsync();
+    void stageWorkbuddyAutoCheckinLegacyLogs().catch(() => {});
+    void getMinimaxCodeAutoCheckinConfigAsync();
+    void getTraeAutoCheckinConfigAsync();
+  }, []);
+
   // Check for updates on startup
   useEffect(() => {
     if (!updateRuntimeInfoLoaded) {
@@ -1630,15 +2264,16 @@ function MainApp() {
     }
 
     const UPDATE_POLL_INTERVAL_MS = 60 * 60 * 1000;
-    let updateCheckInFlight = false;
     let intervalId: number | undefined;
 
     const checkUpdates = async (trigger: 'startup' | 'hourly') => {
-      if (updateCheckInFlight) {
-        writeUpdateLog('info', `${trigger === 'startup' ? '启动' : '每小时轮询'}更新检查跳过：上一次尚未结束`);
+      if (updateCheckInFlightRef.current
+        || updateDownloadOwnerRef.current !== 'none'
+        || pendingSilentUpdateRef.current) {
+        writeUpdateLog('info', `${trigger === 'startup' ? '启动' : '每小时轮询'}更新检查跳过：已有检查、下载或待安装更新`);
         return;
       }
-      updateCheckInFlight = true;
+      updateCheckInFlightRef.current = true;
       const triggerLabel = trigger === 'startup' ? '启动' : '每小时轮询';
       const updateFlowStartedAt = performance.now();
       try {
@@ -1647,6 +2282,7 @@ function MainApp() {
         writeUpdateLog('info', `${triggerLabel}触发自动更新检查流程`);
 
         const settingsInvokeStartedAt = performance.now();
+        const preferenceRevision = updatePromptPolicyRef.current.revision;
         const settings = await invoke<{
           auto_check?: boolean;
           check_interval_hours?: number;
@@ -1659,12 +2295,13 @@ function MainApp() {
           `[StartupPerf][UpdateCheck] get_update_settings completed in ${settingsInvokeElapsed.toFixed(2)}ms`,
         );
         const autoInstall = settings?.auto_install ?? false;
-        const remindOnUpdate = settings?.remind_on_update ?? true;
+        applyUpdateReminderPreference(settings?.remind_on_update ?? true, preferenceRevision);
         const skippedVersion = (settings?.skipped_version ?? '').trim();
-        setUpdateRemindersEnabled(remindOnUpdate);
+        const remoteConfigState = await fetchRemoteConfigState(false);
+        const updatePromptMode = remoteConfigState.updatePromptMode;
         writeUpdateLog(
           'info',
-          `读取更新设置: auto_install=${autoInstall}；启动始终执行更新检查`,
+          `读取更新设置: auto_install=${autoInstall}, update_prompt_mode=${updatePromptMode}；启动始终执行更新检查`,
         );
 
         writeUpdateLog('info', '启动检查立即执行');
@@ -1697,6 +2334,10 @@ function MainApp() {
             console.log(
               `[StartupPerf][UpdateCheck] silent runUpdaterCheck completed in ${(performance.now() - silentCheckStartedAt).toFixed(2)}ms; hasUpdate=${Boolean(update)}`,
             );
+            if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) {
+              await closeUpdaterHandle(update);
+              return;
+            }
             if (update) {
               if (skippedVersion && update.version === skippedVersion) {
                 console.log('[App] Update skipped by user, ignoring:', update.version);
@@ -1715,166 +2356,29 @@ function MainApp() {
                 });
               } else {
                 preparedUpdateInfo = await prepareUpdateNotificationInfo(update);
-                if (remindOnUpdate) {
-                  setUpdateNotificationInfo(preparedUpdateInfo);
-                  handleUpdateCheckResult({
-                    source: 'auto',
-                    status: 'has_update',
-                    currentVersion: preparedUpdateInfo.current_version,
-                    latestVersion: preparedUpdateInfo.latest_version,
-                  });
+                if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) {
+                  await closeUpdaterHandle(update);
+                  return;
                 }
+                setUpdateNotificationInfo(preparedUpdateInfo);
+                handleUpdateCheckResult({
+                  source: 'auto',
+                  status: 'has_update',
+                  currentVersion: preparedUpdateInfo.current_version,
+                  latestVersion: preparedUpdateInfo.latest_version,
+                });
+                openAutomaticUpdatePrompt(update.version, updatePromptMode);
                 console.log('[App] Update found, downloading silently with retry...');
                 writeUpdateLog('info', `检测到新版本，开始静默下载: version=${update.version}`);
-                updateDownloadOwnerRef.current = 'silent';
-                setUpdateRetryStatus('');
-                setUpdateDownloadError('');
-                setUpdateErrorDetails('');
-                setUpdateAction((prev) => {
-                  if (prev.state === 'ready' && prev.version === update.version) {
-                    return prev;
-                  }
-                  return {
-                    state: 'downloading',
-                    version: update.version,
-                    progress: 0,
-                    requiresInstall: true,
-                  };
-                });
-                await invoke('save_pending_update_notes', {
-                  version: update.version,
-                  releaseNotes: preparedUpdateInfo.release_notes,
-                  releaseNotesZh: preparedUpdateInfo.release_notes_zh,
-                }).catch((error) => {
-                  console.error('[App] Failed to cache silent update notes:', error);
-                  writeUpdateLog(
-                    'warn',
-                    `缓存待安装更新说明失败: version=${update.version}, error=${sanitizeUpdaterErrorMessage(error)}`,
-                  );
-                });
                 const silentDownloadStartedAt = performance.now();
-                const downloadedUpdate = await retryWithBackoff(
-                  async (attempt) => {
-                    let candidate: UpdaterUpdate | null = null;
-                    try {
-                      if (attempt === 1) {
-                        candidate = update;
-                      } else {
-                        candidate = await runUpdaterCheck();
-                      }
-
-                      if (!candidate) {
-                        throw new Error('No update available from updater plugin');
-                      }
-
-                      let downloaded = 0;
-                      let contentLength = 0;
-                      const candidateVersion = candidate.version;
-                      await candidate.download((event) => {
-                        setUpdateAction((prev) => {
-                          if (prev.state !== 'downloading') {
-                            return prev;
-                          }
-
-                          if (event.event === 'Started') {
-                            contentLength = event.data.contentLength ?? 0;
-                            return {
-                              ...prev,
-                              version: candidateVersion,
-                              progress: 0,
-                            };
-                          }
-
-                          if (event.event === 'Progress') {
-                            downloaded += event.data.chunkLength;
-                            const nextProgress = contentLength > 0
-                              ? Math.min(100, Math.round((downloaded / contentLength) * 100))
-                              : Math.min(95, prev.progress + 1);
-                            return {
-                              ...prev,
-                              version: candidateVersion,
-                              progress: nextProgress,
-                            };
-                          }
-
-                          return {
-                            ...prev,
-                            version: candidateVersion,
-                            progress: 100,
-                          };
-                        });
-                      });
-                      return candidate;
-                    } catch (error) {
-                      if (candidate) {
-                        await candidate.close().catch(() => {});
-                      }
-                      throw error;
-                    }
-                  },
-                  {
-                    delaysMs: UPDATE_DOWNLOAD_RETRY_DELAYS_MS,
-                    shouldRetry: isRetryableUpdaterError,
-                    onRetry: ({ retryIndex, totalRetries, delayMs, error }) => {
-                      const compactError = sanitizeUpdaterErrorMessage(error);
-                      setUpdateRetryStatus(
-                        t('update_notification.downloadRetrying', {
-                          attempt: retryIndex,
-                          total: totalRetries,
-                        }),
-                      );
-                      console.warn(
-                        `[App] Silent update download failed, retrying (${retryIndex}/${totalRetries}) in ${delayMs}ms:`,
-                        error,
-                      );
-                      writeUpdateLog(
-                        'warn',
-                        `静默更新下载失败，准备重试(${retryIndex}/${totalRetries})，delay=${delayMs}ms，error=${compactError}`,
-                      );
-                      setUpdateAction((prev) => {
-                        if (prev.state !== 'downloading') {
-                          return prev;
-                        }
-                        return {
-                          ...prev,
-                          progress: 0,
-                        };
-                      });
-                    },
-                  },
-                );
+                await runSharedUpdateDownload(update.version, update);
                 console.log(
-                  `[StartupPerf][UpdateCheck] silent update download completed in ${(performance.now() - silentDownloadStartedAt).toFixed(2)}ms; version=${downloadedUpdate.version}`,
+                  `[StartupPerf][UpdateCheck] silent update download finished in ${(performance.now() - silentDownloadStartedAt).toFixed(2)}ms; version=${update.version}`,
                 );
-
-                if (pendingSilentUpdateRef.current) {
-                  await pendingSilentUpdateRef.current.close();
-                }
-                pendingSilentUpdateRef.current = downloadedUpdate;
-                console.log('[App] Silent download complete, waiting for restart to install.');
-                writeUpdateLog(
-                  'info',
-                  `静默更新下载完成，等待用户重启应用生效: version=${downloadedUpdate.version}`,
-                );
-                updateDownloadOwnerRef.current = 'none';
-                setUpdateRetryStatus('');
-                setUpdateDownloadError('');
-                setUpdateErrorDetails('');
-                setSilentUpdateVersion(downloadedUpdate.version);
-                setUpdateAction({
-                  state: 'ready',
-                  version: downloadedUpdate.version,
-                  progress: 100,
-                  requiresInstall: true,
-                });
-                if (remindOnUpdate) {
-                  openUpdateNotification('auto');
-                }
               }
             } else {
               console.log('[App] No update available.');
               writeUpdateLog('info', '更新检查完成：当前已是最新版本');
-              updateDownloadOwnerRef.current = 'none';
               setUpdateRetryStatus('');
               setUpdateDownloadError('');
               setUpdateErrorDetails('');
@@ -1892,12 +2396,12 @@ function MainApp() {
             }
           } catch (err) {
             console.error('[App] Silent update failed:', err);
-            updateDownloadOwnerRef.current = 'none';
+            if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) return;
             writeUpdateLog(
               'error',
-              `静默更新失败，展示更新弹窗: error=${sanitizeUpdaterErrorMessage(err)}`,
+              `静默更新失败，保留左上角更新入口: error=${sanitizeUpdaterErrorMessage(err)}`,
             );
-            if (!remindOnUpdate) {
+            if (!updatePromptPolicyRef.current.enabled) {
               setUpdateRetryStatus('');
               setUpdateDownloadError('');
               setUpdateErrorDetails('');
@@ -1913,7 +2417,7 @@ function MainApp() {
                 return prev;
               });
             }
-            if (preparedUpdateInfo && remindOnUpdate) {
+            if (preparedUpdateInfo && updatePromptPolicyRef.current.enabled) {
               setUpdateNotificationInfo(preparedUpdateInfo);
               setUpdateAction({
                 state: 'available',
@@ -1921,7 +2425,7 @@ function MainApp() {
                 progress: 0,
                 requiresInstall: true,
               });
-              openUpdateNotification('auto');
+              writeUpdateLog('info', `静默更新失败后已在左上角显示更新入口: version=${preparedUpdateInfo.latest_version}`);
             }
           }
         } else {
@@ -1929,10 +2433,10 @@ function MainApp() {
           if (autoInstall && isLinuxManagedUpdate) {
             writeUpdateLog(
               'info',
-              `Linux 包管理安装(${updateRuntimeInfo?.linux_install_kind || 'unknown'})跳过静默下载，改为一键安装弹窗`,
+              `Linux 包管理安装(${updateRuntimeInfo?.linux_install_kind || 'unknown'})跳过静默下载，改为左上角一键安装入口`,
             );
           }
-          writeUpdateLog('info', '后台自动更新关闭，先执行无弹窗检查，仅在发现新版本时展示弹窗');
+          writeUpdateLog('info', '后台自动更新关闭，先执行无弹窗检查，仅在发现新版本时显示左上角入口');
           try {
             const manualCheckStartedAt = performance.now();
             const update = await retryWithBackoff(
@@ -1956,6 +2460,10 @@ function MainApp() {
             console.log(
               `[StartupPerf][UpdateCheck] manual runUpdaterCheck completed in ${(performance.now() - manualCheckStartedAt).toFixed(2)}ms; hasUpdate=${Boolean(update)}`,
             );
+            if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) {
+              await closeUpdaterHandle(update);
+              return;
+            }
 
             if (update) {
               if (skippedVersion && update.version === skippedVersion) {
@@ -1975,20 +2483,25 @@ function MainApp() {
                 });
               } else {
                 const info = await prepareUpdateNotificationInfo(update);
-                if (remindOnUpdate) {
-                  setUpdateNotificationInfo(info);
+                if (updateDownloadOwnerRef.current !== 'none' || pendingSilentUpdateRef.current) {
+                  await closeUpdaterHandle(update);
+                  return;
                 }
+                setUpdateNotificationInfo(info);
                 handleUpdateCheckResult({
                   source: 'auto',
                   status: 'has_update',
                   currentVersion: info.current_version,
                   latestVersion: info.latest_version,
                 });
-                writeUpdateLog('info', `检测到新版本，展示手动更新弹窗: version=${update.version}`);
+                const openedPrompt = openAutomaticUpdatePrompt(update.version, updatePromptMode);
+                writeUpdateLog(
+                  'info',
+                  openedPrompt
+                    ? `检测到新版本，已按远端策略打开更新弹框: version=${update.version}`
+                    : `检测到新版本，已在左上角显示更新入口: version=${update.version}`,
+                );
                 await closeUpdaterHandle(update);
-                if (remindOnUpdate) {
-                  openUpdateNotification('auto');
-                }
               }
             } else {
               writeUpdateLog('info', '更新检查完成：当前已是最新版本');
@@ -2034,7 +2547,7 @@ function MainApp() {
         );
         writeUpdateLog('error', `更新检查流程异常中断: error=${sanitizeUpdaterErrorMessage(error)}`);
       } finally {
-        updateCheckInFlight = false;
+        updateCheckInFlightRef.current = false;
       }
     };
 
@@ -2048,11 +2561,14 @@ function MainApp() {
       }
     };
   }, [
+    applyUpdateReminderPreference,
     closeUpdaterHandle,
+    fetchRemoteConfigState,
     handleUpdateCheckResult,
     isLinuxManagedUpdate,
-    openUpdateNotification,
+    openAutomaticUpdatePrompt,
     prepareUpdateNotificationInfo,
+    runSharedUpdateDownload,
     runUpdaterCheck,
     updateRuntimeInfo?.linux_install_kind,
     updateRuntimeInfoLoaded,
@@ -2066,12 +2582,7 @@ function MainApp() {
       try {
         console.log('[StartupPerf][VersionJump] detection started');
         const versionJumpInvokeStartedAt = performance.now();
-        const jumpInfo = await invoke<{
-          previous_version: string;
-          current_version: string;
-          release_notes: string;
-          release_notes_zh: string;
-        } | null>('check_version_jump');
+        const jumpInfo = await invoke<VersionJumpInfo | null>('check_version_jump');
         console.log(
           `[StartupPerf][VersionJump] check_version_jump completed in ${(performance.now() - versionJumpInvokeStartedAt).toFixed(2)}ms; hasJump=${Boolean(jumpInfo)}`,
         );
@@ -2083,9 +2594,10 @@ function MainApp() {
             }
           ).__agtoolsVersionJumpModalRequestedAt = performance.now();
           setVersionJumpInfo(jumpInfo);
+          setShowVersionJumpNotification(true);
           requestAnimationFrame(() => {
             console.log(
-              `[StartupPerf][VersionJump] first frame after setVersionJumpInfo in ${(performance.now() - versionJumpStartedAt).toFixed(2)}ms`,
+              `[StartupPerf][VersionJump] first frame after opening version jump modal in ${(performance.now() - versionJumpStartedAt).toFixed(2)}ms`,
             );
           });
         }
@@ -2113,6 +2625,13 @@ function MainApp() {
       if (!nextLanguage || nextLanguage === getCurrentLanguage()) {
         return;
       }
+      const request = new CustomEvent('general-language-sync-requested', {
+        cancelable: true,
+        detail: { language: nextLanguage },
+      });
+      if (!window.dispatchEvent(request)) {
+        return;
+      }
       void changeLanguage(nextLanguage);
       window.dispatchEvent(new CustomEvent('general-language-updated', { detail: { language: nextLanguage } }));
     }).then((fn) => { unlisten = fn; });
@@ -2137,9 +2656,11 @@ function MainApp() {
       const platform = normalizeQuotaAlertPlatform(payload.platform);
       const platformLabel = getQuotaAlertPlatformLabel(platform, t);
       const hasRecommendation = Boolean(payload.recommended_account_id && payload.recommended_email);
-      const modelsText = payload.low_models.length > 0
+      const lowQuotaItemsText = payload.low_models.length > 0
         ? payload.low_models.join(', ')
-        : t('quotaAlert.modal.unknownModel', '未知模型');
+        : platform === 'grok'
+          ? t('grok.quotaAlert.unknownItem', '未知配额项')
+          : t('quotaAlert.modal.unknownModel', '未知模型');
 
       showModal({
         title: t('quotaAlert.modal.title', '配额预警'),
@@ -2148,7 +2669,6 @@ function MainApp() {
           '当前账号配额已达到预警阈值，请尽快处理。'
         ),
         width: 'md',
-        closeOnOverlay: false,
         content: (
           <div className="quota-alert-modal-content">
             <div className="quota-alert-modal-row">
@@ -2168,8 +2688,12 @@ function MainApp() {
               <strong>{payload.lowest_percentage}%</strong>
             </div>
             <div className="quota-alert-modal-row quota-alert-modal-row--stack">
-              <span>{t('quotaAlert.modal.models', '触发模型')}</span>
-              <strong>{modelsText}</strong>
+              <span>
+                {platform === 'grok'
+                  ? t('grok.quotaAlert.items', '触发配额项')
+                  : t('quotaAlert.modal.models', '触发模型')}
+              </span>
+              <strong>{lowQuotaItemsText}</strong>
             </div>
             <div className="quota-alert-modal-row">
               <span>{t('quotaAlert.modal.recommended', '建议切换')}</span>
@@ -2208,6 +2732,9 @@ function MainApp() {
                     if (platform === 'codex') {
                       await useCodexAccountStore.getState().switchAccount(targetAccountId);
                       setPage('codex');
+                    } else if (platform === 'claude') {
+                      await useClaudeAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('claude');
                     } else if (platform === 'github_copilot') {
                       await useGitHubCopilotAccountStore.getState().switchAccount(targetAccountId);
                       setPage('github-copilot');
@@ -2220,9 +2747,9 @@ function MainApp() {
                     } else if (platform === 'cursor') {
                       await useCursorAccountStore.getState().switchAccount(targetAccountId);
                       setPage('cursor');
-                    } else if (platform === 'gemini') {
-                      await useGeminiAccountStore.getState().switchAccount(targetAccountId);
-                      setPage('gemini');
+                    } else if (platform === 'grok') {
+                      await useGrokAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('grok');
                     } else if (platform === 'codebuddy') {
                       await useCodebuddyAccountStore.getState().switchAccount(targetAccountId);
                       setPage('codebuddy');
@@ -2232,12 +2759,18 @@ function MainApp() {
                     } else if (platform === 'qoder') {
                       await useQoderAccountStore.getState().switchAccount(targetAccountId);
                       setPage('qoder');
+                    } else if (platform === 'qoder_cn') {
+                      await useQoderCnAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('qoder-cn');
                     } else if (platform === 'trae') {
                       await useTraeAccountStore.getState().switchAccount(targetAccountId);
                       setPage('trae');
                     } else if (platform === 'workbuddy') {
                       await useWorkbuddyAccountStore.getState().switchAccount(targetAccountId);
                       setPage('workbuddy');
+                    } else if (platform === 'minimaxcode') {
+                      await useMinimaxCodeAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('minimaxcode');
                     } else if (platform === 'zed') {
                       await useZedAccountStore.getState().switchAccount(targetAccountId);
                       setPage('zed');
@@ -2289,23 +2822,7 @@ function MainApp() {
     const handleWakeupResult = (payload: WakeupTaskResultPayload) => {
       if (!payload || typeof payload.taskId !== 'string') return;
 
-      // 更新任务的最后运行时间
-      const tasksRaw = localStorage.getItem(TASKS_STORAGE_KEY);
-      if (tasksRaw) {
-        try {
-          const tasks = JSON.parse(tasksRaw) as Array<{ id: string; lastRunAt?: number }>;
-          const nextTasks = tasks.map((task) =>
-            task.id === payload.taskId ? { ...task, lastRunAt: payload.lastRunAt } : task
-          );
-          localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(nextTasks));
-        } catch (error) {
-          console.error('更新唤醒任务时间失败:', error);
-        }
-      }
-
-      // 历史记录已由后端写入文件，这里只需通知前端刷新
       window.dispatchEvent(new CustomEvent('wakeup-task-result', { detail: payload }));
-      window.dispatchEvent(new Event('wakeup-tasks-updated'));
     };
 
     listen<WakeupTaskResultPayload>('wakeup://task-result', (event) => {
@@ -2324,8 +2841,9 @@ function MainApp() {
   useEffect(() => {
     const handleUpdateRequest = (event: Event) => {
       const detail = (event as CustomEvent<{ source?: UpdateCheckSource }>).detail;
-      const source: UpdateCheckSource = detail?.source === 'manual' ? 'manual' : 'auto';
-      void runModalUpdateCheck(source);
+      // Automatic checks use the background flow and its local-preference gate.
+      if (detail?.source !== 'manual') return;
+      void runModalUpdateCheck('manual');
     };
     window.addEventListener('update-check-requested', handleUpdateRequest as EventListener);
     return () => {
@@ -2415,11 +2933,15 @@ function MainApp() {
     const refreshTasks = [
       {
         command: 'refresh_current_quota',
-        errorMessage: 'Failed to refresh Antigravity quotas:',
+        errorMessage: 'Failed to refresh Antigravity IDE quotas:',
       },
       {
         command: 'refresh_current_codex_quota',
         errorMessage: 'Failed to refresh Codex quotas:',
+      },
+      {
+        command: 'refresh_all_claude_quotas',
+        errorMessage: 'Failed to refresh Claude quotas:',
       },
       {
         command: 'refresh_all_github_copilot_tokens',
@@ -2427,7 +2949,7 @@ function MainApp() {
       },
       {
         command: 'refresh_all_windsurf_tokens',
-        errorMessage: 'Failed to refresh Windsurf quotas:',
+        errorMessage: 'Failed to refresh Devin quotas:',
       },
       {
         command: 'refresh_all_kiro_tokens',
@@ -2438,8 +2960,8 @@ function MainApp() {
         errorMessage: 'Failed to refresh Cursor:',
       },
       {
-        command: 'refresh_all_gemini_tokens',
-        errorMessage: 'Failed to refresh Gemini:',
+        command: 'refresh_all_grok_accounts',
+        errorMessage: 'Failed to refresh Grok:',
       },
       {
         command: 'refresh_all_codebuddy_tokens',
@@ -2452,6 +2974,18 @@ function MainApp() {
       {
         command: 'refresh_all_qoder_tokens',
         errorMessage: 'Failed to refresh Qoder:',
+      },
+      {
+        command: 'refresh_all_qoder_cn_tokens',
+        errorMessage: 'Failed to refresh Qoder CN:',
+      },
+      {
+        command: 'refresh_all_zcode_accounts',
+        errorMessage: 'Failed to refresh ZCode:',
+      },
+      {
+        command: 'refresh_all_t3code_accounts',
+        errorMessage: 'Failed to refresh T3 Code:',
       },
       {
         command: 'refresh_all_trae_tokens',
@@ -2472,7 +3006,9 @@ function MainApp() {
       try {
         await Promise.all(
           refreshTasks.map(({ command, errorMessage }) =>
-            invoke(command).catch((error) => {
+            invoke(command, command === 'refresh_current_quota'
+              ? { runtimeTarget: getAntigravityRuntimeTarget() }
+              : undefined).catch((error) => {
               console.error(errorMessage, error);
             }),
           ),
@@ -2494,22 +3030,20 @@ function MainApp() {
     const handlePayload = (payload: unknown) => {
       if (!payload || typeof payload !== 'object') return;
       const detail = payload as AppPathMissingDetail;
-      if (
-        detail.app !== 'antigravity' &&
-        detail.app !== 'codex' &&
-        detail.app !== 'vscode' &&
-        detail.app !== 'windsurf' &&
-        detail.app !== 'kiro' &&
-        detail.app !== 'cursor' &&
-        detail.app !== 'codebuddy' &&
-        detail.app !== 'codebuddy_cn' &&
-        detail.app !== 'qoder' &&
-        detail.app !== 'trae' &&
-        detail.app !== 'zed'
-      ) {
+      if (detail.app === 'codex') {
+        const retry = detail.retry;
+        if (!retry || retry.kind === 'instance' || retry.kind === 'default'
+          || retry.kind === 'switchAccount' || retry.kind === 'codexCommand') {
+          recoverLegacyCodexPath(retry);
+        }
         return;
       }
-      setAppPathMissing(detail);
+      if (!isLaunchPathApp(detail.app) && !isCliPathApp(detail.app)) return;
+      const queue = appPathRequests.current;
+      if (!detail.resume && queue.some((current) => current.app === detail.app
+        && JSON.stringify(current.retry) === JSON.stringify(detail.retry))) return;
+      queue.push(detail);
+      if (queue.length === 1) setAppPathMissing(detail);
     };
 
     listen('app:path_missing', (event) => {
@@ -2518,6 +3052,7 @@ function MainApp() {
 
     const handleWindowEvent = (event: Event) => {
       const custom = event as CustomEvent<AppPathMissingDetail>;
+      if (isCliPathApp(custom.detail?.app) && custom.detail.resume) custom.preventDefault();
       handlePayload(custom.detail);
     };
     window.addEventListener('app-path-missing', handleWindowEvent as EventListener);
@@ -2534,43 +3069,34 @@ function MainApp() {
     let active = true;
     if (!appPathMissing) {
       setAppPathDraft('');
+      setAppLaunchCandidates([]);
       setAppPathDetecting(false);
       setAppPathActionError('');
-      setAppPathCodexLaunchOnSwitch(true);
-      setAppPathCodexLaunchSetting(false);
+      setAppPathScanError('');
       return () => {
         active = false;
       };
     }
+    setAppPathDraft('');
     setAppPathActionError('');
+    setAppPathScanError('');
+    setAppLaunchCandidates([]);
     (async () => {
       try {
-        const config = await invoke<GeneralConfig>('get_general_config');
-        const currentPath =
-          appPathMissing.app === 'codex'
-            ? config.codex_app_path
-            : appPathMissing.app === 'vscode'
-              ? config.vscode_app_path
-              : appPathMissing.app === 'windsurf'
-                ? config.windsurf_app_path
-              : appPathMissing.app === 'kiro'
-                ? config.kiro_app_path
-              : appPathMissing.app === 'cursor'
-                ? config.cursor_app_path
-              : appPathMissing.app === 'codebuddy'
-                ? config.codebuddy_app_path
-              : appPathMissing.app === 'codebuddy_cn'
-                ? config.codebuddy_cn_app_path
-              : appPathMissing.app === 'qoder'
-                ? config.qoder_app_path
-              : appPathMissing.app === 'trae'
-                ? config.trae_app_path
-              : appPathMissing.app === 'zed'
-                ? config.zed_app_path
-              : config.antigravity_app_path;
+        const app = appPathMissing.app;
+        const currentPath = isCliPathApp(app)
+          ? await readCliLaunchPath(app)
+          : await invoke<GeneralConfig>('get_general_config').then((config) =>
+            isTraePlatformApp(app) ? getTraeAppPath(config, app) : config[app === 'antigravity'
+              ? antigravityRecoveryApp === 'antigravity_legacy' ? 'antigravity_legacy_app_path' : 'antigravity_app_path'
+              : app === 'minimaxcode' ? 'minimax_code_app_path' : `${app}_app_path` as const]);
         if (active) {
-          setAppPathDraft(currentPath || '');
-          setAppPathCodexLaunchOnSwitch(config.codex_launch_on_switch ?? true);
+          const normalizedPath = currentPath || '';
+          const shouldClearClaudeDefaultTarget =
+            appPathMissing.app === 'claude' &&
+            appPathMissing.retry?.kind === 'instance' &&
+            isClaudeWindowsAppLaunchTarget(normalizedPath);
+          setAppPathDraft(shouldClearClaudeDefaultTarget ? '' : normalizedPath);
         }
       } catch (error) {
         console.error('Failed to load app path config:', error);
@@ -2579,7 +3105,7 @@ function MainApp() {
     return () => {
       active = false;
     };
-  }, [appPathMissing]);
+  }, [appPathMissing, antigravityRecoveryApp]);
 
   const handlePickMissingAppPath = async () => {
     if (appPathSetting) return;
@@ -2591,100 +3117,176 @@ function MainApp() {
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (path) {
         setAppPathActionError('');
+        setAppPathScanError('');
         setAppPathDraft(path);
+        setAppLaunchCandidates([]);
       }
     } catch (error) {
       console.error('选择应用路径失败:', error);
     }
   };
 
+  const closeMissingAppPath = () => {
+    appPathMissing?.cancel?.();
+    advanceAppPathRequest();
+  };
+
   const handleSaveMissingAppPath = async () => {
     if (!appPathMissing || appPathSetting || appPathDetecting) return;
     const path = appPathDraft.trim();
-    if (!path) return;
+    if (!path && appPathMissing.retry?.kind !== 'configure') return;
+    setAppPathScanError('');
+    if (
+      appPathMissing.app === 'claude' &&
+      appPathMissing.retry?.kind === 'instance' &&
+      isClaudeWindowsAppLaunchTarget(path)
+    ) {
+      setAppPathActionError(
+        t(
+          'appPath.missing.claudeMultiInstanceRequiresExe',
+          'Claude 应用多开需要真实 Claude.exe 路径；Microsoft Store 启动目标仅适用于默认桌面端。',
+        ),
+      );
+      return;
+    }
     setAppPathSetting(true);
     setAppPathActionError('');
+    setAppPathScanError('');
     try {
       const app = appPathMissing.app;
       const retry = appPathMissing.retry;
-      await invoke('set_app_path', { app, path });
-      if (retry?.kind === 'switchAccount' && retry.accountId && app === 'zed') {
-        await useZedAccountStore.getState().switchAccount(retry.accountId);
-        setPage('zed');
-      } else if (retry?.kind === 'switchAccount' && retry.accountId) {
-        await invoke('switch_account', { accountId: retry.accountId });
-        await Promise.allSettled([
-          useAccountStore.getState().fetchAccounts(),
-          useAccountStore.getState().fetchCurrentAccount(),
-        ]);
-      } else if (retry?.kind === 'instance' && retry.instanceId) {
-        if (app === 'codex') {
-          await invoke('codex_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'vscode') {
-          await invoke('github_copilot_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'windsurf') {
-          await invoke('windsurf_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'kiro') {
-          await invoke('kiro_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'cursor') {
-          await invoke('cursor_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'codebuddy') {
-          await invoke('codebuddy_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'codebuddy_cn') {
-          await invoke('codebuddy_cn_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'qoder') {
-          await invoke('qoder_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'trae') {
-          await invoke('trae_start_instance', { instanceId: retry.instanceId });
-        } else if (app === 'zed') {
-          await invoke('zed_start_default_session');
-        } else {
-          await invoke('start_instance', { instanceId: retry.instanceId });
+      const antigravityInstanceStartCommand =
+        antigravityRecoveryTarget === 'antigravity'
+          ? 'antigravity_legacy_start_instance'
+          : 'start_instance';
+      if (isCliPathApp(app)) {
+        await saveCliLaunchPath(app, path);
+        await appPathMissing.resume?.();
+        window.dispatchEvent(new Event('config-updated'));
+        advanceAppPathRequest();
+        return;
+      }
+      await invoke('set_app_path', { app: app === 'antigravity' ? antigravityRecoveryApp : app, path, validate: true });
+      window.dispatchEvent(new Event('config-updated'));
+      if (retry?.kind === 'configure') {
+        advanceAppPathRequest();
+        return;
+      }
+      if (retry?.kind === 'switchAccount' && retry.accountId) {
+        const store = app === 'workbuddy' ? useWorkbuddyAccountStore
+          : app === 'workbuddy_ai' ? useWorkbuddyAiAccountStore
+          : app === 'minimaxcode' ? useMinimaxCodeAccountStore
+          : app === 'zcode' ? useZcodeAccountStore
+          : app === 't3code' ? useT3codeAccountStore
+          : app === 'qoder' ? useQoderAccountStore
+          : app === 'claude' ? useClaudeAccountStore
+          : app === 'zed' ? useZedAccountStore : undefined;
+        if (store) {
+          await store.getState().switchAccount(retry.accountId);
+        } else if (app === 'antigravity') {
+          await invoke('switch_account', {
+            accountId: retry.accountId,
+            runtimeTarget: retry.runtimeTarget,
+            launch: retry.launch,
+          });
+          await Promise.allSettled([
+            useAccountStore.getState().fetchAccounts(),
+            useAccountStore.getState().fetchCurrentAccount(antigravityRecoveryTarget),
+          ]);
         }
       } else {
-        if (app === 'codex') {
-          await invoke('codex_start_instance', { instanceId: '__default__' });
-        } else if (app === 'vscode') {
-          await invoke('github_copilot_start_instance', { instanceId: '__default__' });
-        } else if (app === 'windsurf') {
-          await invoke('windsurf_start_instance', { instanceId: '__default__' });
-        } else if (app === 'kiro') {
-          await invoke('kiro_start_instance', { instanceId: '__default__' });
-        } else if (app === 'cursor') {
-          await invoke('cursor_start_instance', { instanceId: '__default__' });
-        } else if (app === 'codebuddy') {
-          await invoke('codebuddy_start_instance', { instanceId: '__default__' });
-        } else if (app === 'codebuddy_cn') {
-          await invoke('codebuddy_cn_start_instance', { instanceId: '__default__' });
-        } else if (app === 'qoder') {
-          await invoke('qoder_start_instance', { instanceId: '__default__' });
-        } else if (app === 'trae') {
-          await invoke('trae_start_instance', { instanceId: '__default__' });
-        } else if (app === 'zed') {
-          await invoke('zed_start_default_session');
-        } else {
-          await invoke('start_instance', { instanceId: '__default__' });
+        const instanceId = retry?.kind === 'instance' || retry?.kind === 'launchOnly'
+          ? retry.instanceId ?? '__default__' : '__default__';
+        const command = LAUNCH_ONLY_COMMANDS[app];
+        const instanceCommand = INSTANCE_START_COMMANDS[app];
+        if (command && (retry?.kind === 'launchOnly' || !instanceCommand)) {
+          await invoke(command);
+        } else if (isTraePlatformApp(app)) {
+          await invoke(retry?.kind === 'launchOnly' ? 'trae_launch_current' : 'trae_start_instance', {
+            platformId: app, instanceId,
+          });
+        } else if (instanceCommand) {
+          await invoke(instanceCommand, { instanceId });
+        } else if (app === 'antigravity') {
+          if (retry?.kind === 'launchOnly') {
+            await invoke('antigravity_launch_current', { runtimeTarget: antigravityRecoveryTarget });
+          } else {
+            await invoke(antigravityInstanceStartCommand, { instanceId });
+          }
         }
       }
-      setAppPathMissing(null);
+      advanceAppPathRequest();
       setAppPathSetting(false);
     } catch (error) {
+      if (isCodexInstanceAccountConflict(error)) {
+        advanceAppPathRequest();
+        setAppPathSetting(false);
+        return;
+      }
       console.error('设置应用路径失败:', error);
-      setAppPathActionError(String(error));
+      setAppPathActionError((readMissingLaunchPathApp(error) || /^CLI_PATH_NOT_FOUND:/.test(String(error).replace(/^Error: /, '')))
+        ? t('appPath.missing.invalidPath', { app: appPathMissingAppName })
+        : appPathMissing.app === 'qoder' || appPathMissing.app === 'qoder_cn'
+          ? formatQoderError(error, appPathMissing.app === 'qoder_cn' ? 'cn' : 'global')
+          : String(error));
+      setAppPathSetting(false);
+    } finally {
       setAppPathSetting(false);
     }
   };
 
   const handleResetMissingAppPath = async () => {
     if (!appPathMissing || appPathSetting || appPathDetecting) return;
+    const scanApp = appPathMissing.app === 'antigravity' ? antigravityRecoveryApp : appPathMissing.app;
+
+    if (isWindowsPlatform() && !isCliPathApp(scanApp)) {
+      setAppPathDetecting(true);
+      setAppPathActionError('');
+      setAppPathScanError('');
+      try {
+        const candidates = await invoke<AppLaunchCandidate[]>('scan_app_launch_targets', {
+          app: scanApp,
+        });
+        setAppLaunchCandidates(candidates);
+        if (appPathMissing.app === 'claude' && appPathMissing.retry?.kind === 'instance') {
+          const hasMultiInstanceCandidate = candidates.some(
+            (candidate) => candidate.supports_multi_instance,
+          );
+          if (!hasMultiInstanceCandidate && candidates.length > 0) {
+            setAppPathScanError(
+              t(
+                'appPath.missing.claudeMultiInstanceRequiresExe',
+                'Claude 应用多开需要真实 Claude.exe 路径；Microsoft Store 启动目标仅适用于默认桌面端。',
+              ),
+            );
+          }
+        }
+        if (candidates.length === 0) {
+          const detected = await invoke<string | null>('detect_app_path', { app: scanApp, force: true });
+          if (detected) {
+            setAppPathDraft(detected.trim());
+            return;
+          }
+          setAppPathScanError(
+            t('appPath.missing.scanEmptyGeneric', { app: appPathMissingAppName }),
+          );
+        }
+      } catch (error) {
+        console.error('Scanning client launch targets failed:', error);
+        setAppPathScanError(String(error));
+      } finally {
+        setAppPathDetecting(false);
+      }
+      return;
+    }
     setAppPathDetecting(true);
     try {
-      const detected = await invoke<string | null>('detect_app_path', {
-        app: appPathMissing.app,
-        force: true,
-      });
+      const detected = isCliPathApp(scanApp) ? await readCliLaunchPath(scanApp, true)
+        : await invoke<string | null>('detect_app_path', { app: scanApp, force: true });
       setAppPathActionError('');
-      setAppPathDraft((detected || '').trim());
+      setAppPathScanError('');
+      if (detected) setAppPathDraft(detected.trim());
+      else setAppPathScanError(t('appPath.missing.scanEmptyGeneric', { app: appPathMissingAppName }));
     } catch (error) {
       console.error('自动探测应用路径失败:', error);
     } finally {
@@ -2692,31 +3294,25 @@ function MainApp() {
     }
   };
 
-  const handleToggleCodexLaunchInMissingPath = async (enabled: boolean) => {
-    if (!appPathMissing || appPathMissing.app !== 'codex') return;
-    if (appPathSetting || appPathDetecting || appPathCodexLaunchSetting) return;
-    setAppPathCodexLaunchSetting(true);
-    setAppPathActionError('');
-    try {
-      await invoke('set_codex_launch_on_switch', { enabled });
-      setAppPathCodexLaunchOnSwitch(enabled);
-      if (!enabled) {
-        setAppPathMissing(null);
-      }
-    } catch (error) {
-      console.error('更新 Codex 自动启动配置失败:', error);
-      setAppPathActionError(String(error));
-    } finally {
-      setAppPathCodexLaunchSetting(false);
+  const handleSelectAppLaunchCandidate = (candidate: AppLaunchCandidate) => {
+    if (
+      appPathMissing?.app === 'claude' &&
+      appPathMissing.retry?.kind === 'instance' &&
+      !candidate.supports_multi_instance
+    ) {
+      return;
     }
+    setAppPathActionError('');
+    setAppPathScanError('');
+    setAppPathDraft(candidate.target);
   };
 
   // 监听窗口关闭请求事件
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
 
-    listen('window:close_requested', () => {
-      setShowCloseDialog(true);
+    listen<boolean>('window:close_requested', ({ payload }) => {
+      setCloseDialogTrayVisible(payload);
     }).then((fn) => { unlisten = fn; });
 
     return () => {
@@ -2726,40 +3322,34 @@ function MainApp() {
     };
   }, []);
 
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
+  useEffect(() => subscribeTauriEvent<string>('accounts:refresh', ({ payload }) => {
+    if (isAntigravityDeletionRefresh(payload)) {
+      void refreshAfterAntigravityDeletion().then(() =>
+        emitAccountsChanged({ platformId: 'antigravity', reason: 'delete' }),
+      );
+    }
+  }), []);
 
-        listen<string>('tray:navigate', (event) => {
-          const target = String(event.payload || '');
-          switch (target) {
-            case 'overview':
-            case 'codex':
-            case 'github-copilot':
-            case 'windsurf':
-            case 'kiro':
-            case 'cursor':
-            case 'gemini':
-            case 'codebuddy':
-            case 'codebuddy-cn':
-            case 'qoder':
-            case 'trae':
-            case 'workbuddy':
-            case 'zed':
-            case 'manual':
-            case 'settings':
-              setPage(target as Page);
-              break;
-            default:
-              break;
-          }
-        }).then((fn) => { unlisten = fn; });
+  useEffect(() => subscribeTauriEvent('cursor:index-recovered', () => {
+    void useCursorAccountStore.getState().fetchAccounts();
+  }), []);
+  useEffect(() => subscribeTauriEvent<AccountSyncEventPayload>(ACCOUNTS_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.platformId === 'gemini_desktop' && isPageAvailable('gemini-desktop') && payload.sourceWindowLabel !== getCurrentWindow().label) {
+      void useGeminiAccountStore.getState().fetchAccounts(true);
+    }
+    if (payload?.platformId === 'antigravity' && payload.reason === 'wakeup-quota-refresh') {
+      void useAccountStore.getState().fetchAccounts({ background: true });
+    }
+    if (payload?.platformId === 'codex' && payload.reason === 'model-catalog-refresh') {
+      void useCodexAccountStore.getState().fetchAccounts();
+    }
+  }), []);
 
-    return () => {
-      if (unlisten) {
-        unlisten();
-      }
-    };
-  }, []);
+  useEffect(() => subscribeTauriEvent<AccountSyncEventPayload>(CURRENT_ACCOUNT_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.platformId === 'gemini_desktop' && isPageAvailable('gemini-desktop') && payload.sourceWindowLabel !== getCurrentWindow().label) {
+      void useGeminiAccountStore.getState().fetchCurrentAccountId();
+    }
+  }), []);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -2843,56 +3433,23 @@ function MainApp() {
   );
 
   const appPathMissingAppName = appPathMissing
-    ? appPathMissing.app === 'codex'
-      ? 'Codex'
-      : appPathMissing.app === 'vscode'
-        ? 'VS Code'
-        : appPathMissing.app === 'windsurf'
-          ? 'Windsurf'
-          : appPathMissing.app === 'kiro'
-            ? 'Kiro'
-            : appPathMissing.app === 'cursor'
-            ? 'Cursor'
-            : appPathMissing.app === 'codebuddy'
-              ? 'CodeBuddy'
-              : appPathMissing.app === 'codebuddy_cn'
-                ? 'CodeBuddy CN'
-              : appPathMissing.app === 'qoder'
-                ? 'Qoder'
-              : appPathMissing.app === 'trae'
-                ? 'Trae'
-              : 'Antigravity'
+    ? appPathMissing.app === 'antigravity' && antigravityRecoveryApp === 'antigravity'
+      ? 'Antigravity IDE'
+      : isCliPathApp(appPathMissing.app) ? CLI_PATH_LABELS[appPathMissing.app] : APP_PATH_LABELS[appPathMissing.app]
     : '';
-
-  const appPathMissingPathLabel = appPathMissing
-    ? appPathMissing.app === 'codex'
-      ? t('quickSettings.codex.appPath', '启动路径')
-      : appPathMissing.app === 'vscode'
-        ? t('quickSettings.githubCopilot.appPath', 'VS Code 路径')
-        : appPathMissing.app === 'windsurf'
-          ? t('quickSettings.windsurf.appPath', 'Windsurf 路径')
-          : appPathMissing.app === 'kiro'
-            ? t('quickSettings.kiro.appPath', 'Kiro 路径')
-            : appPathMissing.app === 'cursor'
-            ? t('quickSettings.cursor.appPath', 'Cursor 路径')
-            : appPathMissing.app === 'codebuddy'
-              ? t('quickSettings.codebuddy.appPath', 'CodeBuddy 路径')
-              : appPathMissing.app === 'codebuddy_cn'
-                ? t('quickSettings.codebuddyCn.appPath', 'CodeBuddy CN 路径')
-              : appPathMissing.app === 'qoder'
-                ? t('quickSettings.qoder.appPath', 'Qoder 路径')
-              : appPathMissing.app === 'trae'
-                ? t('quickSettings.trae.appPath', 'Trae 路径')
-              : t('quickSettings.antigravity.appPath', '启动路径')
-    : t('quickSettings.antigravity.appPath', '启动路径');
-  const appPathMissingBusy = appPathSetting || appPathDetecting || appPathCodexLaunchSetting;
+  const appPathMissingPathLabel = t('appPath.missing.pathLabel', { app: appPathMissingAppName });
+  const appPathMissingBusy = appPathSetting || appPathDetecting;
+  const claudeMultiInstanceNeedsExe =
+    appPathMissing?.app === 'claude' && appPathMissing.retry?.kind === 'instance';
   const shouldRenderUpdateNotification = showUpdateNotification
     || (updateRemindersEnabled && updateAction.state !== 'hidden');
 
   return (
     <div
-      className={`app-container${isWindowsPlatform() ? ' app-container-windows' : ''}${sideNavLayoutMode === 'classic' ? ' app-container-side-nav-classic' : ''}${sideNavLayoutMode === 'classic' && sideNavClassicCollapsed ? ' app-container-side-nav-classic-collapsed' : ''}`}
+      className={`app-container${isWindowsPlatform() ? ' app-container-windows' : ''}${isLinux ? ' app-container-linux' : ''}${sideNavLayoutMode === 'classic' ? ' app-container-side-nav-classic' : ''}${sideNavLayoutMode === 'classic' && sideNavClassicCollapsed ? ' app-container-side-nav-classic-collapsed' : ''}`}
     >
+      <AppBackground />
+      <ClientInitializationStatus />
       {/* 更新通知：活跃状态时保持挂载，关闭后继续保留当前更新状态 */}
       {shouldRenderUpdateNotification && (
         <div style={showUpdateNotification ? undefined : { display: 'none' }}>
@@ -2900,6 +3457,7 @@ function MainApp() {
           <UpdateNotification
             key={updateNotificationKey}
             updateInfo={updateNotificationInfo}
+            visible={showUpdateNotification}
             checking={updateNotificationChecking}
             onRestartUpdate={handleApplyPendingUpdate}
             actionState={updateAction.state}
@@ -2909,7 +3467,7 @@ function MainApp() {
             actionError={updateDownloadError}
             actionErrorDetails={updateErrorDetails}
             skipError={updateSkipError}
-            onPrimaryAction={handleQuickUpdateActionClick}
+            onPrimaryAction={handleUpdatePrimaryAction}
             onCancelUpdate={cancelUpdateDownload}
             onSkipUpdate={handleSkipUpdateVersion}
             onClose={closeUpdateNotification}
@@ -2920,18 +3478,30 @@ function MainApp() {
       {/* 版本跳跃通知（更新后首次启动） */}
       {versionJumpInfo && (
         <Suspense fallback={null}>
-          <VersionJumpNotification
-            info={versionJumpInfo}
-            onClose={() => setVersionJumpInfo(null)}
-          />
+          {showVersionJumpNotification && (
+            <VersionJumpNotification
+              info={versionJumpInfo}
+              onClose={() => {
+                setShowVersionJumpNotification(false);
+                setVersionJumpInfo(null);
+              }}
+            />
+          )}
         </Suspense>
       )}
       <GlobalModal />
+      <CodexSwitchProgressModal />
+      <CodexCliDaemonNotice />
+      <CodexWakeupConfirmation />
+      <WakeupFailureAlert />
+      <CodexInstanceLaunchProgressModal />
+      <CodexPelicanHost />
+      <WindowsOperationDialog />
 
       {/* 关闭确认对话框 */}
-      {showCloseDialog && (
+      {closeDialogTrayVisible !== null && (
         <Suspense fallback={null}>
-          <CloseConfirmDialog onClose={() => setShowCloseDialog(false)} />
+          <CloseConfirmDialog trayVisible={closeDialogTrayVisible} onClose={() => setCloseDialogTrayVisible(null)} />
         </Suspense>
       )}
 
@@ -2946,13 +3516,17 @@ function MainApp() {
       )}
 
       {appPathMissing && (
-        <div className="qs-overlay" style={{ zIndex: 10100 }}>
-          <div className="qs-modal app-path-missing-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="qs-header">
-              <span className="qs-title">{t('appPath.missing.title', '未找到应用程序路径')}</span>
+        <div className="modal-overlay" style={{ zIndex: 10100 }}>
+          <div className="modal app-path-missing-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>
+                {appPathMissing.retry?.kind === 'configure'
+                  ? appPathMissingPathLabel
+                  : t('appPath.missing.title')}
+              </h2>
               <button
-                className="qs-close"
-                onClick={() => setAppPathMissing(null)}
+                className="modal-close"
+                onClick={closeMissingAppPath}
                 aria-label={t('common.close', '关闭')}
                 disabled={appPathMissingBusy}
               >
@@ -2960,39 +3534,27 @@ function MainApp() {
               </button>
             </div>
 
-            <div className="qs-body">
+            <div className="modal-body qs-body">
               <div className="qs-section">
                 <p className="app-path-missing-desc">
-                  {t('appPath.missing.desc', '未找到 {{app}} 应用程序路径，请立即设置后继续启动。', {
-                    app: appPathMissingAppName,
-                  })}
+                  {appPathMissing.invalidWorkbuddyPath
+                    ? t('workbuddy.errors.nodeAppPath', { path: appPathMissing.invalidWorkbuddyPath })
+                    : appPathMissing.retry?.kind === 'configure' ? t('appPath.missing.configureHint')
+                    : isCliPathApp(appPathMissing.app) ? t('appPath.missing.cliHint', { app: appPathMissingAppName })
+                    : t('appPath.missing.desc', { app: appPathMissingAppName })}
                 </p>
-              </div>
-
-              {appPathMissing.app === 'codex' ? (
-                <div className="qs-section">
-                  <div className="qs-row">
-                    <div className="qs-row-label">
-                      {t('settings.general.codexLaunchOnSwitch', '切换 Codex 时自动启动 Codex App')}
-                    </div>
-                    <label className="qs-switch">
-                      <input
-                        type="checkbox"
-                        checked={appPathCodexLaunchOnSwitch}
-                        disabled={appPathMissingBusy}
-                        onChange={(e) => handleToggleCodexLaunchInMissingPath(e.target.checked)}
-                      />
-                      <span className="qs-switch-slider" />
-                    </label>
-                  </div>
+                {appPathMissing.retry?.kind === 'launchOnly' && (
+                  <p className="app-path-missing-hint">{t('appPath.missing.accountAlreadySwitched')}</p>
+                )}
+                {claudeMultiInstanceNeedsExe ? (
                   <p className="app-path-missing-hint">
                     {t(
-                      'appPath.missing.codexLaunchHint',
-                      '关闭后仅执行切号与登录覆盖，不再尝试启动 Codex App，也不会再次要求设置启动路径。'
+                      'appPath.missing.claudeMultiInstanceRequiresExe',
+                      'Claude 应用多开需要真实 Claude.exe 路径；Microsoft Store 启动目标仅适用于默认桌面端。',
                     )}
                   </p>
-                </div>
-              ) : null}
+                ) : null}
+              </div>
 
               <div className="qs-section">
                 <div className="qs-section-header">
@@ -3003,9 +3565,23 @@ function MainApp() {
                   <input
                     type="text"
                     className="qs-path-input"
+                    aria-label={appPathMissingPathLabel}
+                    autoFocus
                     value={appPathDraft}
-                    placeholder={t('settings.general.codexAppPathPlaceholder', '默认路径')}
-                    onChange={(e) => setAppPathDraft(e.target.value)}
+                    placeholder={
+                      appPathMissing.app === 'claude'
+                        ? t(
+                            'appPath.missing.claudeTargetPlaceholder',
+                            'Claude.exe 路径或 shell:AppsFolder\\...',
+                          )
+                        : t('settings.general.codexAppPathPlaceholder', '默认路径')
+                    }
+                    onChange={(e) => {
+                      setAppPathActionError('');
+                      setAppPathScanError('');
+                      setAppLaunchCandidates([]);
+                      setAppPathDraft(e.target.value);
+                    }}
                     disabled={appPathMissingBusy}
                   />
                   <div className="qs-path-actions">
@@ -3023,7 +3599,9 @@ function MainApp() {
                       title={
                         appPathDetecting
                           ? t('common.loading', '加载中...')
-                          : (
+                          : isWindowsPlatform()
+                            ? t('appPath.missing.scanApps', '检测运行中应用')
+                            : (
                             appPathMissing.app === 'vscode'
                               ? t('settings.general.vscodePathReset', '重置默认')
                               : appPathMissing.app === 'windsurf'
@@ -3038,19 +3616,67 @@ function MainApp() {
                                       ? t('settings.general.codebuddyPathReset', '重置默认')
                                     : appPathMissing.app === 'qoder'
                                       ? t('settings.general.qoderPathReset', '重置默认')
-                                    : appPathMissing.app === 'trae'
+                                    : appPathMissing.app === 'qoder_cn'
+                                      ? t('settings.general.qoderCnPathReset', '重置默认')
+                                    : isTraePlatformApp(appPathMissing.app)
                                       ? t('settings.general.traePathReset', '重置默认')
                                     : t('settings.general.codexPathReset', '重置默认')
                           )
                       }
                     >
-                      <RefreshCw size={12} className={appPathDetecting ? 'spin' : undefined} />
+                      {isWindowsPlatform() ? (
+                        appPathDetecting
+                          ? t('common.loading', '加载中...')
+                          : t('appPath.missing.scanApps', '检测运行中应用')
+                      ) : (
+                        <RefreshCw size={12} className={appPathDetecting ? 'spin' : undefined} />
+                      )}
                     </button>
                   </div>
                 </div>
-                {appPathActionError ? (
+                {isWindowsPlatform() ? (
+                  <>
+                    {appLaunchCandidates.length > 0 ? (
+                      <div className="app-path-candidate-list">
+                        {appLaunchCandidates.map((candidate) => (
+                          <button
+                            key={`${candidate.target_type}:${candidate.target}`}
+                            type="button"
+                            className={`app-path-candidate-item${
+                              appPathDraft.trim() === candidate.target ? ' selected' : ''
+                            }`}
+                            onClick={() => handleSelectAppLaunchCandidate(candidate)}
+                            disabled={
+                              appPathMissingBusy ||
+                              (claudeMultiInstanceNeedsExe && !candidate.supports_multi_instance)
+                            }
+                          >
+                            <div className="app-path-candidate-main">
+                              <span>{candidate.label || appPathMissingAppName}</span>
+                              <span className="app-path-candidate-badge">
+                                {candidate.target_type === 'windows_app'
+                                  ? t('appPath.missing.windowsApp', 'Microsoft Store')
+                                  : 'EXE'}
+                              </span>
+                            </div>
+                            <div className="app-path-candidate-target">{candidate.target}</div>
+                            {!candidate.supports_multi_instance ? (
+                              <div className="app-path-candidate-note">
+                                {t(
+                                  'appPath.missing.defaultOnly',
+                                  '仅适用于默认桌面端；应用多开请选择真实 Claude.exe',
+                                )}
+                              </div>
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+                {appPathScanError || appPathActionError ? (
                   <p className="app-path-missing-error">
-                    {t('messages.switchFailed', { error: appPathActionError })}
+                    {appPathScanError || appPathActionError}
                   </p>
                 ) : null}
               </div>
@@ -3059,7 +3685,7 @@ function MainApp() {
             <div className="modal-footer">
               <button
                 className="btn btn-secondary"
-                onClick={() => setAppPathMissing(null)}
+                onClick={closeMissingAppPath}
                 disabled={appPathMissingBusy}
               >
                 {t('common.cancel', '取消')}
@@ -3067,24 +3693,23 @@ function MainApp() {
               <button
                 className="btn btn-primary"
                 onClick={handleSaveMissingAppPath}
-                disabled={appPathMissingBusy || !appPathDraft.trim()}
+                disabled={appPathMissingBusy || (!appPathDraft.trim() && appPathMissing.retry?.kind !== 'configure')}
               >
-                {t('common.save', '保存')}
+                {t(appPathMissing.retry?.kind === 'configure' ? 'common.save' : 'appPath.missing.saveAndRetry')}
               </button>
             </div>
           </div>
         </div>
       )}
       
-      {/* 顶部固定拖拽区域 */}
-      <div
-        className="drag-region"
-        data-tauri-drag-region
-        onMouseDown={handleDragStart}
-      />
+      {isLinux ? <LinuxWindowTitlebar /> : (
+        <div className="drag-region" data-tauri-drag-region onMouseDown={handleDragStart} />
+      )}
 
       {/* 左侧悬浮导航 */}
       <SideNav
+        classicCollapsed={sideNavClassicCollapsed}
+        onToggleClassicCollapsed={toggleSidebarCollapsed}
         page={page}
         setPage={setPage}
         onOpenPlatformLayout={openPlatformLayoutModal}
@@ -3095,8 +3720,11 @@ function MainApp() {
         updateProgress={updateAction.progress}
         onUpdateActionClick={handleQuickUpdateActionClick}
         updateRemindersEnabled={updateRemindersEnabled}
+        sponsorEntryVisible={sponsorEntryVisible}
         onOpenLogViewer={() => setShowLogViewer(true)}
       />
+
+      <AnnouncementHost onNavigate={setPage} />
 
       {sideNavLayoutMode !== 'classic' && (
         <button
@@ -3125,63 +3753,145 @@ function MainApp() {
       </Suspense>
 
       <div className="main-wrapper">
+        {topRightAdVisible && visibleTopCenterPromoAds.length > 0 ? (
+          <TopCenterPromoBanner ads={visibleTopCenterPromoAds} />
+        ) : null}
         {/* overview 现在是合并后的账号总览页面 */}
         <Suspense fallback={suspenseFallback}>
-          {page === 'dashboard' && (
+          <VisibleBootPage when={page === 'dashboard'}>
             <DashboardPage
               onNavigate={setPage}
               onOpenPlatformLayout={openPlatformLayoutModal}
               onEasterEggTriggerClick={handleBreakoutEntryTriggerClick}
-              topCenterBanner={
-                topRightAdState.ad ? (
-                  <div
-                    className="global-promo-center"
-                    role="complementary"
-                    aria-label={t('common.topRightAd.ariaLabel', '全局右上角广告位')}
-                  >
-                    <div className="global-promo-slot">
-                      <span className="global-ad-slot-badge">
-                        {topRightAdState.ad.badge || t('common.topRightAd.badge', '广告')}
-                      </span>
-                      <div className="global-promo-main">
-                        <p className="global-promo-text">{topRightAdState.ad.text}</p>
-                      </div>
-                      {topRightAdState.ad.ctaUrl ? (
-                        <button className="global-ad-slot-action" onClick={handleTopRightAdClick}>
-                          {topRightAdState.ad.ctaLabel || t('common.topRightAd.action', '查看详情')}
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                ) : null
-              }
             />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'api-relay'}>
+            <ApiKeyFunPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'overview'}>
+            <AccountsPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'gemini-desktop'}>
+            <GeminiDesktopPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'antigravity-usage'}>
+            <AntigravityTokenUsagePage onNavigate={setPage} />
+          </VisibleBootPage>
+          {/* Codex suite: keep both pages mounted after first visit to avoid empty flash when switching. */}
+          {shouldMountCodexSuite && (
+            <Suspense fallback={page === 'codex' ? suspenseFallback : null}>
+              <div
+                className="app-page-keep-alive"
+                hidden={page !== 'codex'}
+                aria-hidden={page !== 'codex'}
+              >
+                <CodexAccountsPage />
+                {page === 'codex' ? <BootReadyMarker /> : null}
+              </div>
+            </Suspense>
           )}
-          {page === 'overview' && <AccountsPage onNavigate={setPage} />}
-          {page === 'codex' && <CodexAccountsPage />}
-          {page === 'github-copilot' && <GitHubCopilotAccountsPage />}
-          {page === 'windsurf' && <WindsurfAccountsPage />}
-          {page === 'kiro' && <KiroAccountsPage />}
-          {page === 'cursor' && <CursorAccountsPage />}
-          {page === 'gemini' && <GeminiAccountsPage />}
-          {page === 'codebuddy' && <CodebuddyAccountsPage />}
-          {page === 'codebuddy-cn' && <CodebuddyCnAccountsPage />}
-          {page === 'qoder' && <QoderAccountsPage />}
-          {page === 'trae' && <TraeAccountsPage />}
-          {page === 'workbuddy' && <WorkbuddyAccountsPage />}
-          {page === 'zed' && <ZedAccountsPage />}
-          {page === 'instances' && <InstancesPage onNavigate={setPage} />}
-          {page === 'fingerprints' && <FingerprintsPage onNavigate={setPage} />}
-          {page === 'wakeup' && <WakeupTasksPage onNavigate={setPage} />}
-          {page === 'verification' && <WakeupVerificationPage onNavigate={setPage} />}
-          {page === '2fa' && <TwoFactorAuthPage />}
-          {page === 'manual' && (
+          {shouldMountCodexSuite && (
+            <Suspense fallback={page === 'codex-api-service' ? suspenseFallback : null}>
+              <div
+                className="app-page-keep-alive"
+                hidden={page !== 'codex-api-service'}
+                aria-hidden={page !== 'codex-api-service'}
+              >
+                <CodexApiServicePage />
+                {page === 'codex-api-service' ? <BootReadyMarker /> : null}
+              </div>
+            </Suspense>
+          )}
+          <VisibleBootPage when={page === 'claude'}>
+            <ClaudeAccountsPage subPlatform="desktop" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'claude-cli'}>
+            <ClaudeAccountsPage subPlatform="cli" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'github-copilot'}>
+            <GitHubCopilotAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'windsurf'}>
+            <WindsurfAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'kiro'}>
+            <KiroAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'cursor'}>
+            <CursorAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'grok'}>
+            <GrokAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'codebuddy'}>
+            <CodebuddyAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'codebuddy-cn'}>
+            <CodebuddyCnAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'qoder'}>
+            <QoderAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'qoder-cn'}>
+            <QoderCnAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'zcode'}>
+            <ZcodeAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 't3code'}>
+            <T3codeAccountsPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'orca'}>
+            <OrcaAccountsPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'trae'}>
+            <TraeAccountsPage platformId="trae" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'trae-solo'}>
+            <TraeAccountsPage platformId="trae_solo" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'trae-cn'}>
+            <TraeAccountsPage platformId="trae_cn" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'trae-solo-cn'}>
+            <TraeAccountsPage platformId="trae_solo_cn" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'workbuddy_ai'}>
+            <WorkbuddyAiAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'workbuddy'}>
+            <WorkbuddyAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'minimaxcode'}>
+            <MinimaxCodeAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'zed'}>
+            <ZedAccountsPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'instances'}>
+            <InstancesPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'wakeup'}>
+            <WakeupTasksPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'verification'}>
+            <WakeupVerificationPage onNavigate={setPage} />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'proxy-management'}>
+            <ProxyManagementPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === '2fa'}>
+            <TwoFactorAuthPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'manual'}>
             <ManualPage
               onNavigate={setPage}
               onOpenPlatformLayout={openPlatformLayoutModal}
             />
-          )}
-          {page === 'settings' && <SettingsPage />}
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'settings'}>
+            <SettingsPage />
+          </VisibleBootPage>
         </Suspense>
       </div>
     </div>
@@ -3190,11 +3900,12 @@ function MainApp() {
 
 function App() {
   const windowLabel = getCurrentWindow().label;
-  if (windowLabel === 'floating-card' || windowLabel.startsWith('instance-floating-card-')) {
-    return <FloatingCardWindow />;
-  }
-
-  return <MainApp />;
+  const floating = windowLabel === 'floating-card' || windowLabel.startsWith('instance-floating-card-');
+  return <>
+    {floating ? <FloatingCardWindow /> : <MainApp />}
+    <CodexPathRecoveryDialog />
+  </>;
 }
 
 export default App;
+import { ClientInitializationStatus } from './components/ClientInitializationStatus';

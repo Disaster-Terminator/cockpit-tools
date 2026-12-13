@@ -23,11 +23,6 @@ const CATEGORY_COLORS: Record<string, string> = {
   other: '#6b7280',
 };
 
-function formatQuotaNumber(value: number): string {
-  if (!Number.isFinite(value)) return '0';
-  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(Math.max(0, value));
-}
-
 function getQuotaClass(remainPercent: number | null): string {
   if (remainPercent == null || !Number.isFinite(remainPercent)) return 'high';
   if (remainPercent <= 10) return 'critical';
@@ -36,7 +31,7 @@ function getQuotaClass(remainPercent: number | null): string {
   return 'high';
 }
 
-export function CodeBuddyQuotaCategoryList({ groups, formatDateTime }: CodeBuddyQuotaCategoryListProps) {
+export function CodeBuddyQuotaCategoryList({ groups, formatNumber, formatDateTime }: CodeBuddyQuotaCategoryListProps) {
   const { t } = useTranslation();
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
 
@@ -58,7 +53,7 @@ export function CodeBuddyQuotaCategoryList({ groups, formatDateTime }: CodeBuddy
   if (visibleGroups.length === 0) {
     return (
       <div className="quota-category-empty">
-        {t('codebuddy.quotaCategory.empty', '暂无配额数据')}
+        {t('common.shared.quota.noData', '暂无配额数据')}
       </div>
     );
   }
@@ -67,36 +62,40 @@ export function CodeBuddyQuotaCategoryList({ groups, formatDateTime }: CodeBuddy
     <div className="quota-category-list">
       {visibleGroups.map((group) => {
         const isExpanded = expandedKeys.has(group.key);
-        const hasDetails = group.items.length > 1 || (group.items.length === 1 && group.items[0].packageName);
+        const hasDetails = group.items.length > 1 || Boolean(group.items[0]?.packageName);
+        const Header = hasDetails ? 'button' : 'div';
 
         return (
           <div key={group.key} className={`quota-category-item ${getQuotaClass(group.remainPercent)}`}>
             {/* 分组头部 - 始终显示 */}
-            <div
+            <Header
               className="quota-category-header"
-              onClick={() => hasDetails && toggleExpand(group.key)}
-              style={{ cursor: hasDetails ? 'pointer' : 'default' }}
+              type={hasDetails ? 'button' : undefined}
+              aria-expanded={hasDetails ? isExpanded : undefined}
+              onClick={hasDetails ? () => toggleExpand(group.key) : undefined}
             >
-              <div className="quota-category-info">
-                <span className="quota-category-icon" style={{ color: CATEGORY_COLORS[group.key] }}>
+              <span className="quota-category-info">
+                <span className="quota-category-icon" style={{ color: CATEGORY_COLORS[group.key] }} aria-hidden="true">
                   {CATEGORY_ICONS[group.key]}
                 </span>
                 <span className="quota-category-label">{group.label}</span>
                 {hasDetails && (
                   <span className="quota-category-count">({group.items.length})</span>
                 )}
-              </div>
-              <div className="quota-category-stats">
+              </span>
+              <span className="quota-category-stats">
                 <span className="quota-category-value">
-                  {formatQuotaNumber(group.used)} / {formatQuotaNumber(group.total)}
+                  {group.unlimited
+                    ? t('common.shared.quota.unlimited', '无限额度')
+                    : `${formatNumber(group.used)} / ${formatNumber(group.total)}`}
                 </span>
                 {hasDetails && (
-                  <span className="quota-category-expand-icon">
+                  <span className="quota-category-expand-icon" aria-hidden="true">
                     {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                   </span>
                 )}
-              </div>
-            </div>
+              </span>
+            </Header>
 
             {/* 进度条 */}
             <div className="quota-category-progress">
@@ -113,6 +112,7 @@ export function CodeBuddyQuotaCategoryList({ groups, formatDateTime }: CodeBuddy
                   <QuotaItemDetail
                     key={`${group.key}-${idx}`}
                     item={item}
+                    formatNumber={formatNumber}
                     formatDateTime={formatDateTime}
                   />
                 ))}
@@ -127,29 +127,32 @@ export function CodeBuddyQuotaCategoryList({ groups, formatDateTime }: CodeBuddy
 
 interface QuotaItemDetailProps {
   item: CodebuddyOfficialQuotaResource;
+  formatNumber: (value: number) => string;
   formatDateTime: (timeMs: number | null) => string;
 }
 
-function QuotaItemDetail({ item, formatDateTime }: QuotaItemDetailProps) {
+function QuotaItemDetail({ item, formatNumber, formatDateTime }: QuotaItemDetailProps) {
   const { t } = useTranslation();
   const remainPercent = item.remainPercent ?? (item.total > 0 ? (item.remain / item.total) * 100 : null);
 
   // 时间显示逻辑
   let timeText = '';
   if (item.expireAt) {
-    timeText = t('codebuddy.quotaQuery.expireAt', '到期时间：{{time}}', { time: formatDateTime(item.expireAt) });
+    timeText = t('common.shared.quota.expiresAt', '到期时间：{{time}}', { time: formatDateTime(item.expireAt) });
   } else if (item.refreshAt) {
-    timeText = t('codebuddy.quotaQuery.updatedAt', '下次刷新时间：{{time}}', { time: formatDateTime(item.refreshAt) });
+    timeText = t('common.shared.quota.resetAt', '重置：{{time}}', { time: formatDateTime(item.refreshAt) });
   }
 
   return (
     <div className={`quota-category-detail-item ${getQuotaClass(remainPercent)}`}>
       <div className="quota-detail-header">
         <span className="quota-detail-name" title={item.packageName || ''}>
-          {item.packageName || t('codebuddy.quotaQuery.packageUnknown', '套餐信息未知')}
+          {item.packageName || t('common.shared.quota.noData', '暂无配额数据')}
         </span>
         <span className={`quota-detail-value ${getQuotaClass(remainPercent)}`}>
-          {formatQuotaNumber(item.used)} / {formatQuotaNumber(item.total)}
+          {item.unlimited
+            ? t('common.shared.quota.unlimited', '无限额度')
+            : `${formatNumber(item.used)} / ${formatNumber(item.total)}`}
         </span>
       </div>
       {timeText && (

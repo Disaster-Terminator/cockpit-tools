@@ -6,49 +6,6 @@ use crate::models::codebuddy::{CodebuddyAccount, CodebuddyOAuthStartResponse};
 use crate::modules::codebuddy_cn_oauth;
 use crate::modules::{codebuddy_cn_account, logger};
 
-fn build_session_json(account: &CodebuddyAccount) -> String {
-    let uid = account.uid.as_deref().unwrap_or("");
-    let nickname = account.nickname.as_deref().unwrap_or("");
-    let enterprise_id = account.enterprise_id.as_deref().unwrap_or("");
-    let enterprise_name = account.enterprise_name.as_deref().unwrap_or("");
-    let domain = account.domain.as_deref().unwrap_or("");
-    let refresh_token = account.refresh_token.as_deref().unwrap_or("");
-    let expires_at = account.expires_at.unwrap_or(0);
-
-    let session = serde_json::json!({
-        "id": "Tencent-Cloud.genie-ide-cn",
-        "token": account.access_token,
-        "refreshToken": refresh_token,
-        "expiresAt": expires_at,
-        "domain": domain,
-        "accessToken": format!("{}+{}", uid, account.access_token),
-        "converted": true,
-        "account": {
-            "id": uid,
-            "uid": uid,
-            "label": nickname,
-            "nickname": nickname,
-            "enterpriseId": enterprise_id,
-            "enterpriseName": enterprise_name,
-            "pluginEnabled": true,
-            "lastLogin": true,
-        },
-        "auth": {
-            "accessToken": account.access_token,
-            "refreshToken": refresh_token,
-            "tokenType": account.token_type.as_deref().unwrap_or("Bearer"),
-            "domain": domain,
-            "expiresAt": expires_at,
-            "expiresIn": expires_at,
-            "refreshExpiresIn": 0,
-            "refreshExpiresAt": 0,
-            "lastRefreshTime": chrono::Utc::now().timestamp_millis(),
-        }
-    });
-
-    session.to_string()
-}
-
 async fn refresh_codebuddy_cn_account_after_login(account: CodebuddyAccount) -> CodebuddyAccount {
     let account_id = account.id.clone();
     match codebuddy_cn_account::refresh_account_token(&account_id).await {
@@ -293,6 +250,33 @@ pub fn codebuddy_cn_oauth_login_cancel(login_id: Option<String>) -> Result<(), S
 }
 
 #[tauri::command]
+pub async fn codebuddy_cn_wxide_login_start() -> Result<CodebuddyOAuthStartResponse, String> {
+    crate::modules::wxide_oauth::start_login().await
+}
+
+#[tauri::command]
+pub async fn codebuddy_cn_wxide_login_complete(
+    app: AppHandle,
+    login_id: String,
+) -> Result<CodebuddyAccount, String> {
+    let payload = crate::modules::wxide_oauth::complete_login(&login_id).await?;
+    let account = codebuddy_cn_account::upsert_account(payload)?;
+    let account = refresh_codebuddy_cn_account_after_login(account).await;
+    if let Err(error) = codebuddy_cn_account::run_quota_alert_if_needed() {
+        logger::log_warn(&format!(
+            "[QuotaAlert][CodeBuddy CN] 微信扫码登录后预警检查失败: {error}"
+        ));
+    }
+    let _ = crate::modules::tray::update_tray_menu(&app);
+    Ok(account)
+}
+
+#[tauri::command]
+pub fn codebuddy_cn_wxide_login_cancel(login_id: String) -> Result<(), String> {
+    crate::modules::wxide_oauth::cancel_login(&login_id).map(|_| ())
+}
+
+#[tauri::command]
 pub async fn add_codebuddy_cn_account_with_token(
     app: AppHandle,
     access_token: String,
@@ -320,7 +304,45 @@ pub fn get_codebuddy_cn_accounts_index_path() -> Result<String, String> {
 pub async fn inject_codebuddy_cn_to_vscode(
     app: AppHandle,
     account_id: String,
+    require_launch: Option<bool>,
+    inline_path_recovery: Option<bool>,
 ) -> Result<String, String> {
+    switch_codebuddy_cn_desktop(
+        app,
+        account_id,
+        DesktopSwitchSource::Ui {
+            require_launch: require_launch.unwrap_or(false),
+            inline_path_recovery: inline_path_recovery.unwrap_or(false),
+        },
+    )
+    .await
+}
+
+pub(crate) enum DesktopSwitchSource {
+    Ui {
+        require_launch: bool,
+        inline_path_recovery: bool,
+    },
+    CockpitCli,
+}
+
+pub(crate) async fn switch_codebuddy_cn_desktop(
+    app: AppHandle,
+    account_id: String,
+    source: DesktopSwitchSource,
+) -> Result<String, String> {
+    let (require_launch, inline_path_recovery) = match source {
+        DesktopSwitchSource::Ui {
+            require_launch,
+            inline_path_recovery,
+        } => (require_launch, inline_path_recovery),
+        DesktopSwitchSource::CockpitCli => (true, false),
+    };
+    if inline_path_recovery && require_launch {
+        tokio::task::spawn_blocking(crate::modules::process::ensure_codebuddy_cn_launch_path_configured)
+            .await
+            .map_err(|error| error.to_string())??;
+    }
     let started_at = Instant::now();
     logger::log_info(&format!(
         "[CodeBuddy CN Switch] 开始切换账号: account_id={}",
@@ -329,77 +351,81 @@ pub async fn inject_codebuddy_cn_to_vscode(
 
     let account = codebuddy_cn_account::load_account(&account_id)
         .ok_or_else(|| format!("CodeBuddy CN account not found: {}", account_id))?;
-
-    let state_db_path = codebuddy_cn_account::get_default_codebuddy_cn_state_db_path()
-        .ok_or_else(|| "无法获取 CodeBuddy CN state.vscdb 路径".to_string())?;
-
-    if !state_db_path.exists() {
-        return Err(format!(
-            "CodeBuddy CN state.vscdb 不存在: {}",
-            state_db_path.display()
-        ));
-    }
-
-    let session_json = build_session_json(&account);
-    let secret_key = r#"{"extensionId":"tencent-cloud.coding-copilot","key":"planning-genie.new.accessTokencn"}"#;
-    let db_key = format!("secret://{}", secret_key);
-
-    if let Err(err) = crate::modules::vscode_inject::inject_secret_to_state_db_for_codebuddy_cn(
-        &state_db_path,
-        &db_key,
-        &session_json,
-    ) {
-        let friendly_err = if err.contains("Safe Storage password")
-            || err.contains("Keychain")
-            || err.contains("Failed to read")
-        {
-            format!(
-                "注入登录状态失败：{}\n\n可能的原因：\n\
-                1. CodeBuddy CN 从未登录过，请先手动打开 CodeBuddy CN 并登录一次\n\
-                2. macOS Keychain 中缺少加密密钥条目\n\n\
-                请尝试：打开 CodeBuddy CN → 登录任意账号 → 退出 → 再使用切号功能",
-                err
-            )
-        } else {
-            err
-        };
-        return Err(friendly_err);
-    }
+    logger::log_info(&format!(
+        "[CN DIAG] inject_codebuddy_cn_to_vscode: loaded account_id={}",
+        account_id
+    ));
 
     if let Err(err) = crate::modules::codebuddy_cn_instance::update_default_settings(
         Some(Some(account_id.clone())),
         None,
         Some(false),
     ) {
+        if require_launch {
+            return Err(err);
+        }
         logger::log_warn(&format!("更新 CodeBuddy CN 默认实例绑定账号失败: {}", err));
     }
+
+    let launch_warning =
+        match crate::commands::codebuddy_cn_instance::codebuddy_cn_switch_default_account_and_start(
+        )
+        .await
+        {
+            Ok(_) => None,
+            Err(err) => {
+                if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 CodeBuddy CN 失败")
+                {
+                    logger::log_warn(&format!("CodeBuddy CN 默认实例启动失败: {}", err));
+                    if !inline_path_recovery && err.contains("APP_PATH_NOT_FOUND:") {
+                        let _ = app.emit(
+                        "app:path_missing",
+                        serde_json::json!({ "app": "codebuddy_cn", "retry": { "kind": "launchOnly" } }),
+                    );
+                    }
+                    Some(err)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
     crate::modules::provider_current_state::set_current_account_id(
         "codebuddy_cn",
         Some(account_id.as_str()),
     )?;
 
-    let launch_warning = match crate::commands::codebuddy_cn_instance::codebuddy_cn_start_instance(
-        "__default__".to_string(),
-    )
+    // The account is committed even when the client subsequently reports a launch warning.
+    // UI callers already publish their own switch event.
+    if matches!(source, DesktopSwitchSource::CockpitCli) {
+        if let Err(err) = app.emit(
+            "accounts:current-changed",
+            serde_json::json!({
+                "platformId": "codebuddy_cn",
+                "accountId": account_id,
+                "reason": "automation-switch",
+            }),
+        ) {
+            logger::log_warn(&format!("[CodeBuddy CN Switch] 通知界面更新当前账号失败: {err}"));
+        }
+    }
+
+    // Commit CLI pointer & default login state only AFTER Cockpit's authoritative switch succeeds,
+    // and execute file I/O off the async runtime thread.
+    let cli_account = account.clone();
+    if let Ok(Err(error)) = tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::codebuddy_cli::select_default_cli_account(
+            &cli_account,
+            crate::modules::codebuddy_cli::Region::China,
+        )
+    })
     .await
     {
-        Ok(_) => None,
-        Err(err) => {
-            if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("启动 CodeBuddy CN 失败")
-            {
-                logger::log_warn(&format!("CodeBuddy CN 默认实例启动失败: {}", err));
-                if err.starts_with("APP_PATH_NOT_FOUND:") || err.contains("APP_PATH_NOT_FOUND:") {
-                    let _ = app.emit(
-                        "app:path_missing",
-                        serde_json::json!({ "app": "codebuddy_cn", "retry": { "kind": "default" } }),
-                    );
-                }
-                Some(err)
-            } else {
-                return Err(err);
-            }
-        }
-    };
+        logger::log_warn(&format!(
+            "[CodeBuddy CN Switch] 同步 CLI 默认登录态失败: {}",
+            error
+        ));
+    }
 
     let _ = crate::modules::tray::update_tray_menu(&app);
 
@@ -411,7 +437,11 @@ pub async fn inject_codebuddy_cn_to_vscode(
             started_at.elapsed().as_millis(),
             err
         ));
-        Ok(format!("切换完成，但 CodeBuddy CN 启动失败: {}", err))
+        if require_launch {
+            Err(err)
+        } else {
+            Ok(format!("切换完成，但 CodeBuddy CN 启动失败: {}", err))
+        }
     } else {
         logger::log_info(&format!(
             "[CodeBuddy CN Switch] 切号成功: account_id={}, email={}, elapsed={}ms",
@@ -421,6 +451,103 @@ pub async fn inject_codebuddy_cn_to_vscode(
         ));
         Ok(format!("切换完成: {}", account.email))
     }
+}
+
+/// 申请一次性注入确认令牌（UI 点击注入按钮时调用，随后传给注入命令）。
+///
+/// 令牌绑定目标（vscode_ext / jetbrains / cli），单次消费，120s 过期。
+#[tauri::command]
+pub fn issue_inject_confirm_token(target: String) -> Result<String, String> {
+    let target = target.trim();
+    if target != "vscode_ext" && target != "jetbrains" && target != "cli" {
+        return Err(format!("未知注入目标: {target}"));
+    }
+    let token = crate::modules::inject_confirm_token::issue(target);
+    Ok(token)
+}
+
+/// 明确确认的本地注入完成后，后台记录服务端诊断。
+pub(super) fn schedule_editor_injection_probe(account_id: String) {
+    tauri::async_runtime::spawn(async move {
+        let result = crate::modules::platform_account_proxy::with_route(
+            "codebuddy_cn",
+            &account_id,
+            async {
+                crate::modules::codebuddy_inject::probe_account_liveness(
+                    &account_id,
+                    crate::utils::http::account_proxy_builder(),
+                )
+                .await;
+                Ok::<(), String>(())
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            logger::log_warn(&format!("[CodeBuddy CN] 跳过注入后的账号探测: {error}"));
+        }
+    });
+}
+
+/// 向 VS Code 内 CodeBuddy 扩展（tencent-cloud.coding-copilot）注入账号登录态。
+///
+/// 编排（路径校验 → 载荷 merge → 写 state.vscdb）在 core 的
+/// `codebuddy_inject::inject_vscode_ext`，本命令只做确认校验与日志。
+/// 不关闭 VS Code：返回结构化字段（target / reloadHintCode），文案由前端 i18n 渲染。
+#[tauri::command]
+pub async fn inject_codebuddy_cn_to_vscode_ext(
+    account_id: String,
+    user_data_dir: Option<String>,
+    confirm_token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    // 纵深防御：一次性令牌（主进程生成、单次消费、带 TTL），不再依赖调用方自报的布尔值。
+    crate::modules::inject_confirm_token::consume(
+        confirm_token.as_deref().unwrap_or_default(),
+        "vscode_ext",
+    )?;
+    let id = account_id.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        crate::modules::codebuddy_inject::inject_vscode_ext(&id, user_data_dir.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    logger::log_info(&format!(
+        "[CodeBuddy CN VSCode Ext] 注入完成: account_id={}, db={}",
+        account_id,
+        outcome.written.join(", ")
+    ));
+    schedule_editor_injection_probe(account_id);
+    serde_json::to_value(&outcome).map_err(|error| format!("序列化注入结果失败: {error}"))
+}
+
+/// 向 CodeBuddy CLI（cbc）注入账号登录态。
+///
+/// 写的是全局登录态文件（`<CodeBuddyExtension>/Data/Public/auth/*.info`），本机所有
+/// cbc 进程都会用到它——与「以指定账号启动 CLI」的环境变量隔离方案不同。
+/// 编排（构造载荷 → 写盘 → 校验）在 core 的 `codebuddy_inject::inject_cli`，
+/// 本命令只做确认校验与日志。
+///
+/// 与编辑器注入不同，这里**不做服务端探活**：注入的职责只是把登录态写进目标，
+/// 账号在服务端是否还有权限由用户自己判断，工具不该替用户拦。
+#[tauri::command]
+pub async fn inject_codebuddy_cn_to_cli(
+    account_id: String,
+    confirm_token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    crate::modules::inject_confirm_token::consume(
+        confirm_token.as_deref().unwrap_or_default(),
+        "cli",
+    )?;
+    let id = account_id.clone();
+    let outcome =
+        tauri::async_runtime::spawn_blocking(move || crate::modules::codebuddy_inject::inject_cli(&id))
+            .await
+            .map_err(|error| error.to_string())??;
+    logger::log_info(&format!(
+        "[CodeBuddy CN CLI] 注入完成: account_id={}, auth_file={}",
+        account_id,
+        outcome.written.join(", ")
+    ));
+    serde_json::to_value(&outcome).map_err(|error| format!("序列化注入结果失败: {error}"))
 }
 
 #[tauri::command]

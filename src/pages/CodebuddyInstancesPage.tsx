@@ -48,7 +48,7 @@ export function CodebuddyInstancesContent({
       renderAccountBadge={(account) => {
         const planBadge = getCodebuddyPlanBadge(account);
         const normalizedClass = planBadge.toLowerCase();
-        return <span className={`instance-plan-badge ${normalizedClass}`}>{planBadge}</span>;
+        return <span className={`tier-badge account-picker-plan ${normalizedClass}`}>{planBadge}</span>;
       }}
       getAccountSearchText={(account) => `${getCodebuddyAccountDisplayEmail(account)} ${getCodebuddyPlanBadge(account)}`}
       appType="codebuddy"
@@ -56,7 +56,7 @@ export function CodebuddyInstancesContent({
       unsupportedTitleKey="common.shared.instances.unsupported.title"
       unsupportedTitleDefault="暂不支持当前系统"
       unsupportedDescKey="codebuddy.instances.unsupported.descPlatform"
-      unsupportedDescDefault="CodeBuddy 多开实例仅支持 macOS、Windows 和 Linux。"
+      unsupportedDescDefault="CodeBuddy 应用多开仅支持 macOS、Windows 和 Linux。"
     />
   );
 }

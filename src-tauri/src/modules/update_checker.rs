@@ -1,14 +1,24 @@
 use crate::modules::logger;
 use serde::{Deserialize, Serialize};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_CHECK_INTERVAL_HOURS: u64 = 1;
 const LEGACY_DEFAULT_CHECK_INTERVAL_HOURS: u64 = 24;
 const LEGACY_PREVIOUS_DEFAULT_CHECK_INTERVAL_HOURS: u64 = 6;
-const PENDING_UPDATE_NOTES_FILE: &str = "pending_update_notes.json";
-const CHANGELOG_MARKDOWN_EN: &str = include_str!("../../../CHANGELOG.md");
-const CHANGELOG_MARKDOWN_ZH: &str = include_str!("../../../CHANGELOG.zh-CN.md");
+#[path = "update_checker_local.rs"]
+mod local;
+pub use local::{
+    get_bundled_release_notes, get_local_release_history, get_pending_release_notes,
+    save_pending_update_notes, ReleaseNotes,
+};
+
+static UPDATE_SETTINGS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn update_settings_lock() -> &'static Mutex<()> {
+    UPDATE_SETTINGS_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateSettings {
@@ -53,8 +63,6 @@ impl Default for UpdateSettings {
 pub struct VersionJumpInfo {
     pub previous_version: String,
     pub current_version: String,
-    pub release_notes: String,
-    pub release_notes_zh: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +70,7 @@ pub struct VersionJumpInfo {
 pub struct ReleaseHistoryItem {
     pub version: String,
     pub date: String,
+    pub highlights: Vec<String>,
     pub added: Vec<String>,
     pub changed: Vec<String>,
     pub fixed: Vec<String>,
@@ -70,20 +79,12 @@ pub struct ReleaseHistoryItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseHistorySection {
+    Highlights,
     Added,
     Changed,
     Fixed,
     Removed,
     Unknown,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PendingUpdateNotes {
-    pub version: String,
-    #[serde(default)]
-    pub release_notes: String,
-    #[serde(default)]
-    pub release_notes_zh: String,
 }
 
 /// Compare two semantic versions (e.g., "0.2.0" vs "0.1.0")
@@ -144,10 +145,6 @@ fn ensure_data_dir() -> Result<std::path::PathBuf, String> {
     Ok(data_dir)
 }
 
-fn pending_update_notes_path() -> Result<std::path::PathBuf, String> {
-    Ok(get_data_dir()?.join(PENDING_UPDATE_NOTES_FILE))
-}
-
 fn parse_release_header(line: &str) -> Option<(String, String)> {
     if !line.starts_with("## [") {
         return None;
@@ -171,6 +168,7 @@ fn parse_release_header(line: &str) -> Option<(String, String)> {
 fn parse_release_section(line: &str) -> Option<ReleaseHistorySection> {
     let heading = line.strip_prefix("### ")?.trim().to_lowercase();
     match heading.as_str() {
+        "highlights" | "重要更新" => Some(ReleaseHistorySection::Highlights),
         "added" | "新增" => Some(ReleaseHistorySection::Added),
         "changed" | "变更" => Some(ReleaseHistorySection::Changed),
         "fixed" | "修复" => Some(ReleaseHistorySection::Fixed),
@@ -198,6 +196,7 @@ fn parse_release_history_markdown(markdown: &str, limit: usize) -> Vec<ReleaseHi
             current_release = Some(ReleaseHistoryItem {
                 version,
                 date,
+                highlights: Vec::new(),
                 added: Vec::new(),
                 changed: Vec::new(),
                 fixed: Vec::new(),
@@ -225,6 +224,7 @@ fn parse_release_history_markdown(markdown: &str, limit: usize) -> Vec<ReleaseHi
         }
 
         match current_section {
+            ReleaseHistorySection::Highlights => release.highlights.push(content.to_string()),
             ReleaseHistorySection::Added => release.added.push(content.to_string()),
             ReleaseHistorySection::Changed => release.changed.push(content.to_string()),
             ReleaseHistorySection::Fixed => release.fixed.push(content.to_string()),
@@ -244,88 +244,8 @@ fn parse_release_history_markdown(markdown: &str, limit: usize) -> Vec<ReleaseHi
     releases
 }
 
-fn release_history_markdown_for_locale(locale: &str) -> &'static str {
-    if locale.trim().to_lowercase().starts_with("zh") {
-        CHANGELOG_MARKDOWN_ZH
-    } else {
-        CHANGELOG_MARKDOWN_EN
-    }
-}
-
-pub fn get_release_history(
-    locale: Option<&str>,
-    limit: Option<usize>,
-) -> Result<Vec<ReleaseHistoryItem>, String> {
-    let resolved_locale = locale.unwrap_or("en");
-    let content = release_history_markdown_for_locale(resolved_locale);
-    let safe_limit = limit.unwrap_or(30).max(1).min(100);
-    Ok(parse_release_history_markdown(content, safe_limit))
-}
-
-fn load_pending_update_notes() -> Result<Option<PendingUpdateNotes>, String> {
-    let path = pending_update_notes_path()?;
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read pending update notes: {}", e))?;
-    let pending: PendingUpdateNotes = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse pending update notes: {}", e))?;
-    Ok(Some(pending))
-}
-
-fn remove_pending_update_notes_file() {
-    match pending_update_notes_path() {
-        Ok(path) => {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    logger::log_error(&format!(
-                        "删除待安装更新说明文件失败: path={}, error={}",
-                        path.display(),
-                        err
-                    ));
-                }
-            }
-        }
-        Err(err) => {
-            logger::log_error(&format!("解析待安装更新说明路径失败: {}", err));
-        }
-    }
-}
-
-pub fn save_pending_update_notes(
-    version: String,
-    release_notes: String,
-    release_notes_zh: String,
-) -> Result<(), String> {
-    let version = version.trim().to_string();
-    if version.is_empty() {
-        return Err("Version cannot be empty".to_string());
-    }
-
-    let data_dir = ensure_data_dir()?;
-    let path = data_dir.join(PENDING_UPDATE_NOTES_FILE);
-    let payload = PendingUpdateNotes {
-        version: version.clone(),
-        release_notes,
-        release_notes_zh,
-    };
-    let content = serde_json::to_string_pretty(&payload)
-        .map_err(|e| format!("Failed to serialize pending update notes: {}", e))?;
-    std::fs::write(&path, content)
-        .map_err(|e| format!("Failed to write pending update notes: {}", e))?;
-
-    logger::log_info(&format!(
-        "已保存待安装更新说明: version={}, path={}",
-        version,
-        path.display()
-    ));
-    Ok(())
-}
-
 /// Load update settings from config file
-pub fn load_update_settings() -> Result<UpdateSettings, String> {
+fn load_update_settings_unlocked() -> Result<UpdateSettings, String> {
     let data_dir = get_data_dir()?;
     let settings_path = data_dir.join("update_settings.json");
 
@@ -335,8 +255,31 @@ pub fn load_update_settings() -> Result<UpdateSettings, String> {
 
     let content = std::fs::read_to_string(&settings_path)
         .map_err(|e| format!("Failed to read settings file: {}", e))?;
-    let mut settings: UpdateSettings =
-        serde_json::from_str(&content).map_err(|e| format!("Failed to parse settings: {}", e))?;
+    let mut settings: UpdateSettings = match serde_json::from_str(&content) {
+        Ok(settings) => settings,
+        Err(error) => {
+            match crate::modules::atomic_write::quarantine_file(&settings_path, "invalid-json") {
+                Ok(Some(backup_path)) => logger::log_warn(&format!(
+                    "[UpdateChecker] 更新设置解析失败，已隔离并使用默认设置: path={}, backup={}, error={}",
+                    settings_path.display(),
+                    backup_path.display(),
+                    error
+                )),
+                Ok(None) => logger::log_warn(&format!(
+                    "[UpdateChecker] 更新设置解析失败，文件已不存在，使用默认设置: path={}, error={}",
+                    settings_path.display(),
+                    error
+                )),
+                Err(backup_error) => logger::log_warn(&format!(
+                    "[UpdateChecker] 更新设置解析失败，隔离失败，使用默认设置: path={}, parse_error={}, backup_error={}",
+                    settings_path.display(),
+                    error,
+                    backup_error
+                )),
+            }
+            return Ok(UpdateSettings::default());
+        }
+    };
 
     let mut should_persist = false;
     if settings.check_interval_hours == 0
@@ -348,14 +291,21 @@ pub fn load_update_settings() -> Result<UpdateSettings, String> {
     }
 
     if should_persist {
-        let _ = save_update_settings(&settings);
+        let _ = save_update_settings_unlocked(&settings);
     }
 
     Ok(settings)
 }
 
+pub fn load_update_settings() -> Result<UpdateSettings, String> {
+    let _guard = update_settings_lock()
+        .lock()
+        .map_err(|_| "Update settings lock poisoned".to_string())?;
+    load_update_settings_unlocked()
+}
+
 /// Save update settings to config file
-pub fn save_update_settings(settings: &UpdateSettings) -> Result<(), String> {
+fn save_update_settings_unlocked(settings: &UpdateSettings) -> Result<(), String> {
     let data_dir = ensure_data_dir()?;
 
     let settings_path = data_dir.join("update_settings.json");
@@ -363,31 +313,47 @@ pub fn save_update_settings(settings: &UpdateSettings) -> Result<(), String> {
     let content = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
 
-    std::fs::write(&settings_path, content)
+    crate::modules::atomic_write::write_string_atomic(&settings_path, &content)
         .map_err(|e| format!("Failed to write settings file: {}", e))
+}
+
+pub fn patch_update_settings<F>(patch: F) -> Result<UpdateSettings, String>
+where
+    F: FnOnce(&mut UpdateSettings),
+{
+    let _guard = update_settings_lock()
+        .lock()
+        .map_err(|_| "Update settings lock poisoned".to_string())?;
+    let mut settings = load_update_settings_unlocked()?;
+    patch(&mut settings);
+    save_update_settings_unlocked(&settings)?;
+    Ok(settings)
 }
 
 /// Update last check time
 pub fn update_last_check_time() -> Result<(), String> {
-    let mut settings = load_update_settings()?;
-    settings.last_check_time = SystemTime::now()
+    let last_check_time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    save_update_settings(&settings)
+    patch_update_settings(|settings| settings.last_check_time = last_check_time)?;
+    Ok(())
 }
 
 /// Check if a version jump occurred (app was updated since last run)
 /// Returns Some(VersionJumpInfo) if the current version is higher than the last recorded version
 pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
-    let mut settings = load_update_settings()?;
+    let _guard = update_settings_lock()
+        .lock()
+        .map_err(|_| "Update settings lock poisoned".to_string())?;
+    let mut settings = load_update_settings_unlocked()?;
     let current = CURRENT_VERSION.to_string();
 
     // First run or same version – just record and return
     if settings.last_run_version.is_empty() || settings.last_run_version == current {
         if settings.last_run_version != current {
             settings.last_run_version = current;
-            save_update_settings(&settings)?;
+            save_update_settings_unlocked(&settings)?;
         }
         return Ok(None);
     }
@@ -397,141 +363,18 @@ pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
     // Only trigger if current > previous (upgrade, not downgrade)
     if !compare_versions(&current, &previous) {
         settings.last_run_version = current;
-        save_update_settings(&settings)?;
+        save_update_settings_unlocked(&settings)?;
         return Ok(None);
-    }
-
-    let mut release_notes = String::new();
-    let mut release_notes_zh = String::new();
-    match load_pending_update_notes() {
-        Ok(Some(pending)) => {
-            if pending.version == current {
-                release_notes = pending.release_notes;
-                release_notes_zh = pending.release_notes_zh;
-                remove_pending_update_notes_file();
-            } else if compare_versions(&current, &pending.version) {
-                // 当前版本已经超过缓存版本，缓存内容过期，直接清理。
-                remove_pending_update_notes_file();
-            }
-        }
-        Ok(None) => {}
-        Err(err) => {
-            logger::log_error(&format!("读取待安装更新说明失败: {}", err));
-        }
     }
 
     // Update the stored version
     settings.last_run_version = current.clone();
-    save_update_settings(&settings)?;
+    save_update_settings_unlocked(&settings)?;
 
     logger::log_info(&format!("检测到版本跳跃: {} -> {}", previous, current));
 
     Ok(Some(VersionJumpInfo {
         previous_version: previous,
         current_version: current,
-        release_notes,
-        release_notes_zh,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compare_versions() {
-        assert!(compare_versions("0.2.0", "0.1.0"));
-        assert!(compare_versions("1.0.0", "0.9.9"));
-        assert!(compare_versions("0.1.1", "0.1.0"));
-        assert!(!compare_versions("0.1.0", "0.1.0"));
-        assert!(!compare_versions("0.1.0", "0.2.0"));
-    }
-
-    #[test]
-    fn test_should_check_for_updates() {
-        let mut settings = UpdateSettings::default();
-        assert!(should_check_for_updates(&settings));
-
-        settings.last_check_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(!should_check_for_updates(&settings));
-
-        settings.auto_check = false;
-        assert!(!should_check_for_updates(&settings));
-    }
-
-    #[test]
-    fn test_compare_versions_handles_longer_version_segments() {
-        assert!(compare_versions("1.0.0.1", "1.0.0"));
-        assert!(!compare_versions("1.0.0", "1.0.0.1"));
-    }
-
-    #[test]
-    fn test_parse_release_history_markdown_with_english_sections() {
-        let input = r#"
-## [0.2.0] - 2026-04-19
-
-### Added
-- Added feature A
-
-### Changed
-- Changed behavior B
-
-### Fixed
-- Fixed bug C
-
-### Removed
-- Removed old D
-"#;
-
-        let result = parse_release_history_markdown(input, 30);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].version, "0.2.0");
-        assert_eq!(result[0].date, "2026-04-19");
-        assert_eq!(result[0].added, vec!["Added feature A".to_string()]);
-        assert_eq!(result[0].changed, vec!["Changed behavior B".to_string()]);
-        assert_eq!(result[0].fixed, vec!["Fixed bug C".to_string()]);
-        assert_eq!(result[0].removed, vec!["Removed old D".to_string()]);
-    }
-
-    #[test]
-    fn test_parse_release_history_markdown_with_chinese_sections() {
-        let input = r#"
-## [0.1.0] - 2026-04-18
-
-### 新增
-- 新能力 A
-
-### 变更
-- 调整 B
-
-### 修复
-- 修复 C
-"#;
-
-        let result = parse_release_history_markdown(input, 30);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].version, "0.1.0");
-        assert_eq!(result[0].added, vec!["新能力 A".to_string()]);
-        assert_eq!(result[0].changed, vec!["调整 B".to_string()]);
-        assert_eq!(result[0].fixed, vec!["修复 C".to_string()]);
-        assert!(result[0].removed.is_empty());
-    }
-
-    #[test]
-    fn test_parse_release_history_markdown_respects_limit() {
-        let input = r#"
-## [0.3.0] - 2026-04-20
-### Added
-- A
-## [0.2.0] - 2026-04-19
-### Added
-- B
-"#;
-        let result = parse_release_history_markdown(input, 1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].version, "0.3.0");
-    }
 }

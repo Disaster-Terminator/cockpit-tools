@@ -1,7 +1,10 @@
 import { useState, useMemo, useCallback } from 'react';
 import { X, Download, Sparkles, RefreshCw, Check, XCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { useEscClose } from '../hooks/useEscClose';
+import { prependUpdaterReleaseHighlights } from '../utils/updaterReleaseNotes';
 import './UpdateNotification.css';
 
 export interface UpdateInfo {
@@ -25,6 +28,7 @@ export interface UpdateCheckResult {
 }
 
 interface UpdateNotificationProps {
+  visible?: boolean;
   updateInfo?: UpdateInfo | null;
   checking?: boolean;
   onClose: () => void;
@@ -43,6 +47,7 @@ interface UpdateNotificationProps {
 
 export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
   updateInfo = null,
+  visible = true,
   checking = false,
   onClose,
   onRestartUpdate,
@@ -58,6 +63,9 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
   onSkipUpdate,
 }) => {
   const { t, i18n } = useTranslation();
+
+  useEscClose(visible, onClose);
+
   const [showErrorDetails, setShowErrorDetails] = useState(false);
   const [isRestarting, setIsRestarting] = useState(false);
   const [isSkipping, setIsSkipping] = useState(false);
@@ -75,8 +83,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
       if (onRestartUpdate) {
         await onRestartUpdate();
       } else {
-        const { relaunch } = await import('@tauri-apps/plugin-process');
-        await relaunch();
+        await invoke('relaunch_after_update');
       }
     } catch (error) {
       console.error('Failed to relaunch after update:', error);
@@ -116,9 +123,14 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
   const releaseNotes = useMemo(() => {
     if (!updateInfo) return '';
     const isZh = i18n.language.startsWith('zh');
-    return isZh && updateInfo.release_notes_zh
+    const notes = isZh && updateInfo.release_notes_zh
       ? updateInfo.release_notes_zh
       : updateInfo.release_notes;
+    return prependUpdaterReleaseHighlights(
+      updateInfo.latest_version,
+      notes,
+      i18n.language,
+    );
   }, [updateInfo, i18n.language]);
 
   // 简单的 Markdown 渲染
@@ -165,15 +177,16 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
   const isDownloaded = Boolean(updateInfo) && actionState === 'ready' && versionMatched;
   const clampedProgress = Math.max(0, Math.min(100, Math.round(actionProgress)));
   const mergedRetryStatus = actionRetryStatus;
-  const isError =
-    Boolean(actionError) && !checking && !isDownloading && !isInstalling && !isDownloaded;
+  const showActionError =
+    Boolean(actionError) && !checking && !isDownloading && !isInstalling;
+  const isError = showActionError && !isDownloaded;
   const canSkipByState = actionState === 'available' || isDownloaded;
   const showSkipAction = Boolean(onSkipUpdate)
     && canSkipByState
     && !checking
     && !isDownloading
     && !isInstalling
-    && !isError;
+    && !showActionError;
   const modalTitle = updateInfo
     ? t('update_notification.title')
     : t('settings.about.checkUpdate');
@@ -191,7 +204,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
       : t('common.loading');
 
     return (
-      <div className="modal-overlay update-overlay" onClick={handleClose}>
+      <div className="modal-overlay update-overlay">
         <div className="modal update-modal" onClick={(event) => event.stopPropagation()}>
           <div className="modal-header">
             <h2 className="update-modal-title">
@@ -230,7 +243,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
   }
 
   return (
-    <div className="modal-overlay update-overlay" onClick={handleClose}>
+    <div className="modal-overlay update-overlay">
       <div className="modal update-modal" onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <h2 className="update-modal-title">
@@ -298,7 +311,7 @@ export const UpdateNotification: React.FC<UpdateNotificationProps> = ({
             </div>
           )}
 
-          {isError && (
+          {showActionError && (
             <div className="update-status update-status-error">
               <span>
                 {actionError || t('update_notification.autoUpdateFailed', 'Auto-update failed. You can download manually.')}

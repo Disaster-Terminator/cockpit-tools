@@ -4,16 +4,30 @@ export interface Account {
     name?: string;
     tags?: string[];
     notes?: string;
+    two_factor_secret?: string;
+    account_password?: string;
+    phone_number?: string;
+    mail_url?: string;
+    pending_oauth?: boolean;
     token: TokenData;
-    fingerprint_id?: string;
     quota?: QuotaData;
     quota_error?: QuotaErrorInfo;
+    agy_quota_check?: AgyQuotaCheck;
     disabled?: boolean;
     disabled_reason?: string;
     disabled_at?: number;
     protected_models?: string[];
     created_at: number;
     last_used: number;
+  last_switched_at?: number | null;
+}
+
+export interface AccountNoteUpdate {
+    note?: string;
+    twoFactorSecret?: string;
+    accountPassword?: string;
+    phoneNumber?: string;
+    mailUrl?: string;
 }
 
 export interface TokenData {
@@ -28,13 +42,56 @@ export interface TokenData {
     session_id?: string;
 }
 
+export interface QuotaSummaryWindow {
+    id: string;
+    period: string;
+    percentage: number;
+    reset_time?: string;
+    summary_exhausted?: boolean;
+}
+
+export interface QuotaSummaryGroup {
+    id: string;
+    name: string;
+    models?: string[];
+    windows: QuotaSummaryWindow[];
+}
+
 export interface QuotaData {
     models: ModelQuota[];
     last_updated: number;
+    queried_with_agy?: boolean;
+    quota_data_stale?: boolean;
+    quota_summary_stale?: boolean;
+    quota_summary_updated_at?: number;
+    quota_summary_groups?: QuotaSummaryGroup[];
     is_forbidden?: boolean;
     subscription_tier?: string;
     credits?: CreditInfo[];
     tier_id?: string;
+    is_gcp_tos?: boolean;
+    project_id?: string;
+}
+
+export interface AgyQuotaCheck {
+    started_at: number;
+    error?: AgyQuotaError;
+    fallback_succeeded: boolean;
+}
+
+interface AgyQuotaError {
+    reason: string;
+    detail?: string;
+    exit_code?: number;
+    cli?: AgyCliDiagnostic;
+}
+
+export type AgyProxySource = 'account' | 'cockpit' | 'direct' | 'inherited' | 'provider';
+
+export interface AgyCliDiagnostic {
+    path?: string;
+    version?: string;
+    proxy_source: AgyProxySource;
 }
 
 export interface CreditInfo {
@@ -46,6 +103,8 @@ export interface CreditInfo {
 export interface QuotaErrorInfo {
     code?: number;
     message: string;
+    reason?: string;
+    validation_url?: string;
     timestamp: number;
 }
 
@@ -54,29 +113,7 @@ export interface ModelQuota {
     display_name?: string;
     percentage: number;
     reset_time: string;
-}
-
-export interface DeviceProfile {
-    machine_id: string;
-    mac_machine_id: string;
-    dev_device_id: string;
-    sqm_id: string;
-    service_machine_id?: string;
-}
-
-export interface DeviceProfileVersion {
-    id: string;
-    created_at: number;
-    label: string;
-    profile: DeviceProfile;
-    is_current?: boolean;
-}
-
-export interface DeviceProfiles {
-    current_storage?: DeviceProfile;
-    bound_profile?: DeviceProfile;
-    history: DeviceProfileVersion[];
-    baseline?: DeviceProfile;
+    summary_exhausted?: boolean;
 }
 
 export interface RefreshStats {
@@ -84,18 +121,4 @@ export interface RefreshStats {
     success: number;
     failed: number;
     details: string[];
-}
-
-// 指纹类型
-export interface Fingerprint {
-    id: string;
-    name: string;
-    profile: DeviceProfile;
-    created_at: number;
-}
-
-export interface FingerprintWithStats extends Fingerprint {
-    is_original: boolean;
-    is_current: boolean;
-    bound_account_count: number;
 }

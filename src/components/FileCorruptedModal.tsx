@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { FolderOpen, X } from 'lucide-react';
+import { useEscClose } from '../hooks/useEscClose';
 
 export interface FileCorruptedError {
   error_type: 'file_corrupted';
@@ -51,6 +52,8 @@ export function FileCorruptedModal({ error, onClose }: FileCorruptedModalProps) 
   const { t } = useTranslation();
   const [actionError, setActionError] = useState<string | null>(null);
 
+  useEscClose(true, onClose);
+
   const handleOpenFolder = async () => {
     try {
       setActionError(null);
@@ -69,7 +72,7 @@ export function FileCorruptedModal({ error, onClose }: FileCorruptedModalProps) 
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay">
       <div className="modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
         <div className="modal-header">
           <h2 style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

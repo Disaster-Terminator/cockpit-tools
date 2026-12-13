@@ -8,6 +8,7 @@ export type ExternalProviderImportPayload = {
   page: Page;
   token: string;
   importUrl?: string | null;
+  apiBaseUrl?: string | null;
   minAppVersion?: string | null;
   autoImport: boolean;
   activate: boolean;
@@ -27,6 +28,10 @@ type RawExternalProviderImportPayload = {
   importPayload?: unknown;
   importUrl?: unknown;
   import_url?: unknown;
+  apiBaseUrl?: unknown;
+  api_base_url?: unknown;
+  baseUrl?: unknown;
+  base_url?: unknown;
   minAppVersion?: unknown;
   min_app_version?: unknown;
   autoImport?: unknown;
@@ -58,16 +63,24 @@ function isJsonLikePayload(raw: string): boolean {
 const IMPORT_TARGET_PAGES: ReadonlySet<Page> = new Set<Page>([
   'overview',
   'codex',
+  'claude',
   'github-copilot',
   'windsurf',
   'kiro',
   'cursor',
-  'gemini',
+  'grok',
   'codebuddy',
   'codebuddy-cn',
   'qoder',
+  'qoder-cn',
+  'zcode',
+  't3code',
   'trae',
+  'trae-solo',
+  'trae-cn',
+  'trae-solo-cn',
   'workbuddy',
+  'minimaxcode',
   'zed',
 ]);
 
@@ -76,6 +89,7 @@ const PROVIDER_ALIAS_MAP: Record<string, PlatformId> = {
   overview: 'antigravity',
   accounts: 'antigravity',
   codex: 'codex',
+  claude: 'claude_manager',
   zed: 'zed',
   github_copilot: 'github-copilot',
   githubcopilot: 'github-copilot',
@@ -83,13 +97,25 @@ const PROVIDER_ALIAS_MAP: Record<string, PlatformId> = {
   windsurf: 'windsurf',
   kiro: 'kiro',
   cursor: 'cursor',
-  gemini: 'gemini',
+  grok: 'grok',
   codebuddy: 'codebuddy',
   codebuddy_cn: 'codebuddy_cn',
   codebuddycn: 'codebuddy_cn',
   qoder: 'qoder',
+  qoder_cn: 'qoder_cn',
+  qodercn: 'qoder_cn',
+  zcode: 'zcode',
+  t3code: 't3code',
+  t3: 't3code',
   trae: 'trae',
+  trae_solo: 'trae_solo',
+  traesolo: 'trae_solo',
+  trae_cn: 'trae_cn',
+  traecn: 'trae_cn',
+  trae_solo_cn: 'trae_solo_cn',
+  traesolocn: 'trae_solo_cn',
   workbuddy: 'workbuddy',
+  minimaxcode: 'minimaxcode',
 };
 
 let pendingExternalProviderImport: ExternalProviderImportPayload | null = null;
@@ -157,6 +183,9 @@ export function normalizeExternalProviderImportPayload(
       payload.token ?? payload.importToken ?? payload.payload ?? payload.importPayload,
     ) ?? '';
   const importUrl = readString(payload.importUrl ?? payload.import_url);
+  const apiBaseUrl = readString(
+    payload.apiBaseUrl ?? payload.api_base_url ?? payload.baseUrl ?? payload.base_url,
+  );
   if (!token && !importUrl) return null;
   const minAppVersion =
     readString(payload.minAppVersion ?? payload.min_app_version)?.replace(/^v/i, '') ?? null;
@@ -170,6 +199,7 @@ export function normalizeExternalProviderImportPayload(
     autoImport: parseBooleanLike(payload.autoImport ?? payload.autoSubmit),
     tokenLength: token.length,
     hasImportUrl: Boolean(importUrl),
+    apiBaseUrl: apiBaseUrl ?? null,
     minAppVersion,
   });
 
@@ -178,6 +208,7 @@ export function normalizeExternalProviderImportPayload(
     page,
     token,
     importUrl,
+    apiBaseUrl,
     minAppVersion,
     autoImport: parseBooleanLike(payload.autoImport ?? payload.autoSubmit),
     activate: parseBooleanLike(payload.activate ?? payload.autoActivate),
@@ -192,6 +223,7 @@ export function queueExternalProviderImport(payload: ExternalProviderImportPaylo
     page: payload.page,
     autoImport: payload.autoImport,
     tokenLength: payload.token.length,
+    apiBaseUrl: payload.apiBaseUrl ?? null,
     minAppVersion: payload.minAppVersion ?? null,
   });
   pendingExternalProviderImport = payload;
@@ -218,6 +250,7 @@ export function consumeQueuedExternalProviderImportForPlatform(
     page: payload.page,
     autoImport: payload.autoImport,
     tokenLength: payload.token.length,
+    apiBaseUrl: payload.apiBaseUrl ?? null,
   });
   return payload;
 }

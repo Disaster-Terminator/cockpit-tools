@@ -3,80 +3,316 @@
 
 #[cfg(not(target_os = "macos"))]
 use std::collections::{HashMap, HashSet};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(target_os = "macos")]
+use tauri::image::Image;
 #[cfg(not(target_os = "macos"))]
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{
-    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    tray::{TrayIcon, TrayIconBuilder},
     Emitter, Runtime,
 };
 use tracing::info;
 
+#[cfg(target_os = "macos")]
+use crate::modules::config::TrayIconStyle;
 use crate::modules::logger;
+
+#[path = "tray_click.rs"]
+mod tray_click;
+use tray_click::handle_tray_event;
+
+#[cfg(not(target_os = "macos"))]
+#[path = "tray_t3code.rs"]
+mod tray_t3code;
 
 /// 托盘菜单 ID
 pub const TRAY_ID: &str = "main-tray";
 
 #[cfg(target_os = "macos")]
+const MACOS_STATUS_ITEM_AUTOSAVE_NAME: &str = "com.jlcodes.cockpit-tools.main-tray";
+
+#[cfg(target_os = "macos")]
 static MACOS_TRAY_SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// How long a rebuild request waits for its neighbours before the menu is built.
+///
+/// Long enough to swallow a quota sweep's fan-out, short enough that a tray the
+/// user opens right after switching accounts already shows the new state.
+const TRAY_MENU_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Rebuild requests received since the pending rebuild last took a batch.
+static TRAY_MENU_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+/// Whether a worker is already committed to serving the outstanding requests.
+static TRAY_MENU_REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
+/// Newest tray snapshot waiting to be applied on the UI thread.
+/// Older queued applies compare against this and drop themselves.
+#[cfg(not(target_os = "macos"))]
+static TRAY_MENU_APPLY_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// 单层最多直出的平台数量（超出进入“更多平台”子菜单）
 #[cfg(not(target_os = "macos"))]
 const TRAY_PLATFORM_MAX_VISIBLE: usize = 6;
 
+#[cfg(not(target_os = "macos"))]
+fn next_tray_menu_apply_generation(slot: &AtomicUsize) -> usize {
+    slot.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_stale_tray_menu_apply(slot: &AtomicUsize, generation: usize) -> bool {
+    slot.load(Ordering::Acquire) != generation
+}
+
+#[cfg(not(target_os = "macos"))]
+fn split_tray_menu_visible_overflow<T>(
+    mut entries: Vec<T>,
+    max_visible: usize,
+) -> (Vec<T>, Vec<T>) {
+    let split_index = entries.len().min(max_visible);
+    let overflow = entries.split_off(split_index);
+    (entries, overflow)
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_TEMPLATE_ICON_SIZE: u32 = 36;
+
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_TEMPLATE_FALLBACK_RGB: u8 = 225;
+
+#[cfg(target_os = "macos")]
+fn build_macos_template_tray_icon() -> Result<Image<'static>, tauri::Error> {
+    let source = Image::from_bytes(include_bytes!("../../icons/tray/status-template.png"))?;
+    let source_width = source.width();
+    let source_height = source.height();
+    let source_rgba = source.rgba();
+    let target_size = MACOS_TRAY_TEMPLATE_ICON_SIZE;
+    let mut target_rgba = Vec::with_capacity((target_size * target_size * 4) as usize);
+
+    for target_y in 0..target_size {
+        let src_y_start = target_y * source_height / target_size;
+        let src_y_end = ((target_y + 1) * source_height / target_size)
+            .max(src_y_start + 1)
+            .min(source_height);
+
+        for target_x in 0..target_size {
+            let src_x_start = target_x * source_width / target_size;
+            let src_x_end = ((target_x + 1) * source_width / target_size)
+                .max(src_x_start + 1)
+                .min(source_width);
+
+            let mut alpha_sum: u32 = 0;
+            let mut sample_count: u32 = 0;
+            for src_y in src_y_start..src_y_end {
+                for src_x in src_x_start..src_x_end {
+                    let index = ((src_y * source_width + src_x) * 4 + 3) as usize;
+                    alpha_sum += source_rgba[index] as u32;
+                    sample_count += 1;
+                }
+            }
+
+            let alpha = if sample_count == 0 {
+                0
+            } else {
+                (alpha_sum / sample_count) as u8
+            };
+            target_rgba.extend_from_slice(&[
+                MACOS_TRAY_TEMPLATE_FALLBACK_RGB,
+                MACOS_TRAY_TEMPLATE_FALLBACK_RGB,
+                MACOS_TRAY_TEMPLATE_FALLBACK_RGB,
+                alpha,
+            ]);
+        }
+    }
+
+    Ok(Image::new_owned(target_rgba, target_size, target_size))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_tray_icon_for_style<'a, R: Runtime>(
+    app: &'a tauri::AppHandle<R>,
+    style: TrayIconStyle,
+) -> Result<(Image<'a>, bool), tauri::Error> {
+    match style {
+        TrayIconStyle::Template => Ok((build_macos_template_tray_icon()?, true)),
+        TrayIconStyle::Color => Ok((
+            app.default_window_icon()
+                .expect("default window icon should exist")
+                .clone(),
+            false,
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_status_item_identity<R: Runtime>(tray: &TrayIcon<R>) {
+    let result = tray.with_inner_tray_icon(|tray_icon| {
+        let Some(status_item) = tray_icon.ns_status_item() else {
+            return "status_item=none".to_string();
+        };
+
+        let autosave_name = objc2_foundation::NSString::from_str(MACOS_STATUS_ITEM_AUTOSAVE_NAME);
+        status_item.setAutosaveName(Some(&autosave_name));
+        status_item.setVisible(true);
+        status_item.setLength(objc2_app_kit::NSVariableStatusItemLength);
+
+        let current_autosave_name = status_item.autosaveName().to_string();
+        format!(
+            "autosave_name={}, visible={}, length={}",
+            current_autosave_name,
+            status_item.isVisible(),
+            status_item.length()
+        )
+    });
+
+    match result {
+        Ok(detail) => logger::log_info(&format!("[Tray] macOS 状态栏项目身份已设置: {}", detail)),
+        Err(err) => logger::log_warn(&format!("[Tray] macOS 状态栏项目身份设置失败: {}", err)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_tray_icon_style<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+    let config = crate::modules::config::get_user_config();
+    if !config.show_tray_icon {
+        return Ok(());
+    }
+    let style = config.tray_icon_style;
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let (icon, icon_as_template) =
+            macos_tray_icon_for_style(app, style).map_err(|err| err.to_string())?;
+        let icon_width = icon.width();
+        let icon_height = icon.height();
+        tray.set_icon(Some(icon)).map_err(|err| err.to_string())?;
+        tray.set_icon_as_template(icon_as_template)
+            .map_err(|err| err.to_string())?;
+        let rect_log = match tray.rect() {
+            Ok(Some(rect)) => format!("rect={:?}", rect),
+            Ok(None) => "rect=none".to_string(),
+            Err(err) => format!("rect_error={}", err),
+        };
+        logger::log_info(&format!(
+            "[Tray] macOS 菜单栏图标样式已应用: style={}, icon={}x{}, template={}, {}",
+            style.as_str(),
+            icon_width,
+            icon_height,
+            icon_as_template,
+            rect_log
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_tray_visibility<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    visible: bool,
+) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_visible(visible).map_err(|err| err.to_string())?;
+        #[cfg(target_os = "macos")]
+        if visible {
+            // Showing the icon again creates a new native status item.
+            configure_macos_status_item_identity(&tray);
+            apply_tray_icon_style(app)?;
+        }
+    } else if visible {
+        create_tray_skeleton(app).map_err(|err| err.to_string())?;
+    }
+    if visible {
+        update_tray_menu(app)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PlatformId {
     Antigravity,
+    #[cfg(target_os = "macos")]
+    GeminiDesktop,
+    T3Code,
+    Orca,
     Codex,
+    Claude,
     Zed,
     GitHubCopilot,
     Windsurf,
     Kiro,
     Cursor,
-    Gemini,
+
+    Grok,
     Codebuddy,
     CodebuddyCn,
     Qoder,
+    QoderCn,
+    Zcode,
     Trae,
+    TraeSolo,
+    TraeCn,
+    TraeSoloCn,
     Workbuddy,
+    MinimaxCode,
 }
 
 impl PlatformId {
-    pub(crate) fn default_order() -> [Self; 13] {
+    pub(crate) fn default_order() -> impl Iterator<Item = Self> {
         [
-            Self::Antigravity,
+            Self::Claude,
             Self::Codex,
+            Self::Antigravity,
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop,
+            Self::T3Code,
+            Self::Orca,
             Self::Zed,
             Self::GitHubCopilot,
             Self::Windsurf,
             Self::Kiro,
             Self::Cursor,
-            Self::Gemini,
+            Self::Grok,
             Self::Codebuddy,
             Self::CodebuddyCn,
             Self::Qoder,
+            Self::QoderCn,
+            Self::Zcode,
             Self::Trae,
+            Self::TraeSolo,
+            Self::TraeCn,
+            Self::TraeSoloCn,
             Self::Workbuddy,
+            Self::MinimaxCode,
         ]
+        .into_iter()
     }
 
     pub(crate) fn from_str(value: &str) -> Option<Self> {
         match value {
             crate::modules::tray_layout::PLATFORM_ANTIGRAVITY => Some(Self::Antigravity),
+            #[cfg(target_os = "macos")]
+            crate::modules::tray_layout::PLATFORM_GEMINI_DESKTOP | "gemini-desktop" => {
+                Some(Self::GeminiDesktop)
+            }
+            crate::modules::tray_layout::PLATFORM_T3CODE => Some(Self::T3Code),
+            crate::modules::tray_layout::PLATFORM_ORCA => Some(Self::Orca),
             crate::modules::tray_layout::PLATFORM_CODEX => Some(Self::Codex),
+            crate::modules::tray_layout::PLATFORM_CLAUDE_MANAGER => Some(Self::Claude),
             crate::modules::tray_layout::PLATFORM_ZED => Some(Self::Zed),
             crate::modules::tray_layout::PLATFORM_GITHUB_COPILOT => Some(Self::GitHubCopilot),
             crate::modules::tray_layout::PLATFORM_WINDSURF => Some(Self::Windsurf),
             crate::modules::tray_layout::PLATFORM_KIRO => Some(Self::Kiro),
             crate::modules::tray_layout::PLATFORM_CURSOR => Some(Self::Cursor),
-            crate::modules::tray_layout::PLATFORM_GEMINI => Some(Self::Gemini),
+            crate::modules::tray_layout::PLATFORM_GROK => Some(Self::Grok),
             crate::modules::tray_layout::PLATFORM_CODEBUDDY => Some(Self::Codebuddy),
             crate::modules::tray_layout::PLATFORM_CODEBUDDY_CN => Some(Self::CodebuddyCn),
             crate::modules::tray_layout::PLATFORM_QODER => Some(Self::Qoder),
+            crate::modules::tray_layout::PLATFORM_QODER_CN => Some(Self::QoderCn),
+            crate::modules::tray_layout::PLATFORM_ZCODE => Some(Self::Zcode),
             crate::modules::tray_layout::PLATFORM_TRAE => Some(Self::Trae),
+            crate::modules::tray_layout::PLATFORM_TRAE_SOLO => Some(Self::TraeSolo),
+            crate::modules::tray_layout::PLATFORM_TRAE_CN => Some(Self::TraeCn),
+            crate::modules::tray_layout::PLATFORM_TRAE_SOLO_CN => Some(Self::TraeSoloCn),
             crate::modules::tray_layout::PLATFORM_WORKBUDDY => Some(Self::Workbuddy),
+            crate::modules::tray_layout::PLATFORM_MINIMAX_CODE => Some(Self::MinimaxCode),
             _ => None,
         }
     }
@@ -84,54 +320,87 @@ impl PlatformId {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Antigravity => crate::modules::tray_layout::PLATFORM_ANTIGRAVITY,
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => crate::modules::tray_layout::PLATFORM_GEMINI_DESKTOP,
+            Self::T3Code => crate::modules::tray_layout::PLATFORM_T3CODE,
+            Self::Orca => crate::modules::tray_layout::PLATFORM_ORCA,
             Self::Codex => crate::modules::tray_layout::PLATFORM_CODEX,
+            Self::Claude => crate::modules::tray_layout::PLATFORM_CLAUDE_MANAGER,
             Self::Zed => crate::modules::tray_layout::PLATFORM_ZED,
             Self::GitHubCopilot => crate::modules::tray_layout::PLATFORM_GITHUB_COPILOT,
             Self::Windsurf => crate::modules::tray_layout::PLATFORM_WINDSURF,
             Self::Kiro => crate::modules::tray_layout::PLATFORM_KIRO,
             Self::Cursor => crate::modules::tray_layout::PLATFORM_CURSOR,
-            Self::Gemini => crate::modules::tray_layout::PLATFORM_GEMINI,
+            Self::Grok => crate::modules::tray_layout::PLATFORM_GROK,
             Self::Codebuddy => crate::modules::tray_layout::PLATFORM_CODEBUDDY,
             Self::CodebuddyCn => crate::modules::tray_layout::PLATFORM_CODEBUDDY_CN,
             Self::Qoder => crate::modules::tray_layout::PLATFORM_QODER,
+            Self::QoderCn => crate::modules::tray_layout::PLATFORM_QODER_CN,
+            Self::Zcode => crate::modules::tray_layout::PLATFORM_ZCODE,
             Self::Trae => crate::modules::tray_layout::PLATFORM_TRAE,
+            Self::TraeSolo => crate::modules::tray_layout::PLATFORM_TRAE_SOLO,
+            Self::TraeCn => crate::modules::tray_layout::PLATFORM_TRAE_CN,
+            Self::TraeSoloCn => crate::modules::tray_layout::PLATFORM_TRAE_SOLO_CN,
             Self::Workbuddy => crate::modules::tray_layout::PLATFORM_WORKBUDDY,
+            Self::MinimaxCode => crate::modules::tray_layout::PLATFORM_MINIMAX_CODE,
         }
     }
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Antigravity => "Antigravity",
+            Self::Antigravity => "Antigravity IDE",
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => "Gemini",
+            Self::T3Code => "T3 Code",
+            Self::Orca => "Orca",
             Self::Codex => "Codex",
+            Self::Claude => "Claude",
             Self::Zed => "Zed",
             Self::GitHubCopilot => "GitHub Copilot",
             Self::Windsurf => "Windsurf",
             Self::Kiro => "Kiro",
             Self::Cursor => "Cursor",
-            Self::Gemini => "Gemini Cli",
+            Self::Grok => "Grok CLI",
             Self::Codebuddy => "CodeBuddy",
             Self::CodebuddyCn => "CodeBuddy CN",
             Self::Qoder => "Qoder",
+            Self::QoderCn => "Qoder CN",
+            Self::Zcode => "ZCode",
             Self::Trae => "Trae",
+            Self::TraeSolo => super::trae_account::TraePlatformKind::TraeSolo.display_name(),
+            Self::TraeCn => "Trae CN",
+            Self::TraeSoloCn => super::trae_account::TraePlatformKind::TraeSoloCn.display_name(),
             Self::Workbuddy => "WorkBuddy",
+            Self::MinimaxCode => "MiniMax Code",
         }
     }
 
     pub(crate) fn nav_target(self) -> &'static str {
         match self {
             Self::Antigravity => "overview",
+            #[cfg(target_os = "macos")]
+            Self::GeminiDesktop => "gemini-desktop",
+            Self::T3Code => "t3code",
+            Self::Orca => "orca",
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::Zed => "zed",
             Self::GitHubCopilot => "github-copilot",
             Self::Windsurf => "windsurf",
             Self::Kiro => "kiro",
             Self::Cursor => "cursor",
-            Self::Gemini => "gemini",
+            Self::Grok => "grok",
             Self::Codebuddy => "codebuddy",
             Self::CodebuddyCn => "codebuddy-cn",
             Self::Qoder => "qoder",
+            Self::QoderCn => "qoder-cn",
+            Self::Zcode => "zcode",
             Self::Trae => "trae",
+            Self::TraeSolo => "trae-solo",
+            Self::TraeCn => "trae-cn",
+            Self::TraeSoloCn => "trae-solo-cn",
             Self::Workbuddy => "workbuddy",
+            Self::MinimaxCode => "minimaxcode",
         }
     }
 }
@@ -163,6 +432,41 @@ enum TrayMenuEntry {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_os = "macos"))]
+struct TrayMenuSnapshotPlatform {
+    submenu_id: String,
+    title: String,
+    platform_id: String,
+    account: String,
+    quota_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_os = "macos"))]
+enum TrayMenuSnapshotEntry {
+    Platform(TrayMenuSnapshotPlatform),
+    Group {
+        submenu_id: String,
+        name: String,
+        platforms: Vec<TrayMenuSnapshotPlatform>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_os = "macos"))]
+struct TrayMenuSnapshot {
+    show_window: String,
+    show_floating_card: String,
+    refresh_quota: String,
+    settings: String,
+    quit: String,
+    more_platforms: String,
+    no_platform_selected: String,
+    visible_entries: Vec<TrayMenuSnapshotEntry>,
+    overflow_entries: Vec<TrayMenuSnapshotEntry>,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg(not(target_os = "macos"))]
 struct CopilotMetric {
@@ -185,6 +489,13 @@ pub fn create_tray_skeleton<R: Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<TrayIcon<R>, tauri::Error> {
     info!("[Tray] 创建骨架托盘...");
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        *APPLIED_TRAY_MENU_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
 
     #[cfg(not(target_os = "macos"))]
     let lang = crate::modules::config::get_user_config().language;
@@ -253,12 +564,30 @@ pub fn create_tray_skeleton<R: Runtime>(
         menu
     };
 
+    #[cfg(target_os = "macos")]
+    let (tray_icon, tray_icon_as_template) = macos_tray_icon_for_style(
+        app,
+        crate::modules::config::get_user_config().tray_icon_style,
+    )?;
+    #[cfg(target_os = "macos")]
+    let tray_icon_log = format!(
+        "icon={}x{}, template={}",
+        tray_icon.width(),
+        tray_icon.height(),
+        tray_icon_as_template
+    );
+    #[cfg(not(target_os = "macos"))]
+    let tray_icon = app.default_window_icon().unwrap().clone();
+
     let builder = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(app.default_window_icon().unwrap().clone())
+        .icon(tray_icon)
         .show_menu_on_left_click(false)
         .tooltip("Cockpit Tools")
         .on_menu_event(handle_menu_event)
         .on_tray_icon_event(handle_tray_event);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_as_template(tray_icon_as_template);
 
     #[cfg(not(target_os = "macos"))]
     let builder = builder.menu(&menu);
@@ -267,65 +596,164 @@ pub fn create_tray_skeleton<R: Runtime>(
 
     #[cfg(target_os = "macos")]
     let _ = tray.set_show_menu_on_left_click(false);
+    #[cfg(target_os = "macos")]
+    let _ = tray.set_icon_as_template(tray_icon_as_template);
+    #[cfg(target_os = "macos")]
+    configure_macos_status_item_identity(&tray);
+
+    #[cfg(target_os = "macos")]
+    {
+        let rect_log = match tray.rect() {
+            Ok(Some(rect)) => format!("rect={:?}", rect),
+            Ok(None) => "rect=none".to_string(),
+            Err(err) => format!("rect_error={}", err),
+        };
+        logger::log_info(&format!(
+            "[Tray] macOS 骨架托盘状态: {}, {}",
+            tray_icon_log, rect_log
+        ));
+    }
 
     info!("[Tray] 骨架托盘创建完成，等待后台加载完整菜单");
     Ok(tray)
 }
 
+/// Collect tray labels and current-account quota text without touching native menus.
+#[cfg(not(target_os = "macos"))]
+fn collect_tray_menu_snapshot() -> TrayMenuSnapshot {
+    let config = crate::modules::config::get_user_config();
+    let lang = config.language.clone();
+    let ordered_entries = resolve_tray_entries();
+    let snapshot_entries: Vec<TrayMenuSnapshotEntry> = ordered_entries
+        .iter()
+        .map(|entry| snapshot_tray_entry(entry, &lang))
+        .collect();
+    let (visible_entries, overflow_entries) =
+        split_tray_menu_visible_overflow(snapshot_entries, TRAY_PLATFORM_MAX_VISIBLE);
+
+    TrayMenuSnapshot {
+        show_window: get_text("show_window", &lang),
+        show_floating_card: get_text("show_floating_card", &lang),
+        refresh_quota: get_text("refresh_quota", &lang),
+        settings: get_text("settings", &lang),
+        quit: get_text("quit", &lang),
+        more_platforms: get_text("more_platforms", &lang),
+        no_platform_selected: get_text("no_platform_selected", &lang),
+        visible_entries,
+        overflow_entries,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_tray_entry(entry: &TrayMenuEntry, lang: &str) -> TrayMenuSnapshotEntry {
+    map_tray_entry_to_snapshot(entry, |platform| get_account_display_info(platform, lang))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn map_tray_entry_to_snapshot<F>(entry: &TrayMenuEntry, mut lookup: F) -> TrayMenuSnapshotEntry
+where
+    F: FnMut(PlatformId) -> AccountDisplayInfo,
+{
+    match entry {
+        TrayMenuEntry::Platform(platform) => TrayMenuSnapshotEntry::Platform(snapshot_platform(
+            *platform,
+            format!("platform:{}:submenu", platform.as_str()),
+            platform.title().to_string(),
+            lookup(*platform),
+        )),
+        TrayMenuEntry::Group {
+            id,
+            name,
+            platforms,
+        } => {
+            if let [platform] = platforms.as_slice() {
+                return TrayMenuSnapshotEntry::Platform(snapshot_platform(
+                    *platform,
+                    format!("group:{}:submenu", id),
+                    name.clone(),
+                    lookup(*platform),
+                ));
+            }
+
+            TrayMenuSnapshotEntry::Group {
+                submenu_id: format!("group:{}:submenu", id),
+                name: name.clone(),
+                platforms: platforms
+                    .iter()
+                    .map(|platform| {
+                        snapshot_platform(
+                            *platform,
+                            format!("platform:{}:submenu", platform.as_str()),
+                            platform.title().to_string(),
+                            lookup(*platform),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_platform(
+    platform: PlatformId,
+    submenu_id: String,
+    title: String,
+    info: AccountDisplayInfo,
+) -> TrayMenuSnapshotPlatform {
+    TrayMenuSnapshotPlatform {
+        submenu_id,
+        title,
+        platform_id: platform.as_str().to_string(),
+        account: info.account,
+        quota_lines: info.quota_lines,
+    }
+}
+
 /// 构建托盘菜单
 #[cfg(not(target_os = "macos"))]
-fn build_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Menu<R>, tauri::Error> {
-    let config = crate::modules::config::get_user_config();
-    let lang = &config.language;
-
+fn build_tray_menu_from_snapshot<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    snapshot: &TrayMenuSnapshot,
+) -> Result<Menu<R>, tauri::Error> {
     let show_window = MenuItem::with_id(
         app,
         menu_ids::SHOW_WINDOW,
-        get_text("show_window", lang),
+        &snapshot.show_window,
         true,
         None::<&str>,
     )?;
     let refresh_quota = MenuItem::with_id(
         app,
         menu_ids::REFRESH_QUOTA,
-        get_text("refresh_quota", lang),
+        &snapshot.refresh_quota,
         true,
         None::<&str>,
     )?;
     let show_floating_card = MenuItem::with_id(
         app,
         menu_ids::SHOW_FLOATING_CARD,
-        get_text("show_floating_card", lang),
+        &snapshot.show_floating_card,
         true,
         None::<&str>,
     )?;
     let settings = MenuItem::with_id(
         app,
         menu_ids::SETTINGS,
-        get_text("settings", lang),
+        &snapshot.settings,
         true,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(
-        app,
-        menu_ids::QUIT,
-        get_text("quit", lang),
-        true,
-        None::<&str>,
-    )?;
-
-    let ordered_entries = resolve_tray_entries();
-    let split_index = ordered_entries.len().min(TRAY_PLATFORM_MAX_VISIBLE);
-    let (visible_entries, overflow_entries) = ordered_entries.split_at(split_index);
+    let quit = MenuItem::with_id(app, menu_ids::QUIT, &snapshot.quit, true, None::<&str>)?;
 
     let mut visible_submenus: Vec<Submenu<R>> = Vec::new();
-    for entry in visible_entries {
-        visible_submenus.push(build_tray_entry_submenu(app, entry, lang)?);
+    for entry in &snapshot.visible_entries {
+        visible_submenus.push(build_tray_entry_submenu_from_snapshot(app, entry)?);
     }
 
     let mut overflow_submenus: Vec<Submenu<R>> = Vec::new();
-    for entry in overflow_entries {
-        overflow_submenus.push(build_tray_entry_submenu(app, entry, lang)?);
+    for entry in &snapshot.overflow_entries {
+        overflow_submenus.push(build_tray_entry_submenu_from_snapshot(app, entry)?);
     }
 
     let overflow_refs: Vec<&dyn IsMenuItem<R>> = overflow_submenus
@@ -338,7 +766,7 @@ fn build_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Menu<R>, tau
         Some(Submenu::with_id_and_items(
             app,
             "tray_more_platforms",
-            get_text("more_platforms", lang),
+            &snapshot.more_platforms,
             true,
             &overflow_refs,
         )?)
@@ -348,7 +776,7 @@ fn build_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Menu<R>, tau
         Some(MenuItem::with_id(
             app,
             "tray_no_platform_selected",
-            get_text("no_platform_selected", lang),
+            &snapshot.no_platform_selected,
             true,
             None::<&str>,
         )?)
@@ -381,62 +809,76 @@ fn build_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Menu<R>, tau
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_tray_entry_submenu<R: Runtime>(
+fn build_tray_entry_submenu_from_snapshot<R: Runtime>(
     app: &tauri::AppHandle<R>,
-    entry: &TrayMenuEntry,
-    lang: &str,
+    entry: &TrayMenuSnapshotEntry,
 ) -> Result<Submenu<R>, tauri::Error> {
     match entry {
-        TrayMenuEntry::Platform(platform) => build_platform_submenu(app, *platform, lang),
-        TrayMenuEntry::Group {
-            id,
+        TrayMenuSnapshotEntry::Platform(platform) => {
+            build_platform_details_submenu_from_snapshot(app, platform)
+        }
+        TrayMenuSnapshotEntry::Group {
+            submenu_id,
             name,
             platforms,
-        } => build_platform_group_submenu(app, id, name, platforms, lang),
+        } => {
+            let mut submenus: Vec<Submenu<R>> = Vec::new();
+            for platform in platforms {
+                submenus.push(build_platform_details_submenu_from_snapshot(app, platform)?);
+            }
+            let refs: Vec<&dyn IsMenuItem<R>> = submenus
+                .iter()
+                .map(|submenu| submenu as &dyn IsMenuItem<R>)
+                .collect();
+            Submenu::with_id_and_items(app, submenu_id, name, true, &refs)
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_platform_group_submenu<R: Runtime>(
+fn build_platform_details_submenu_from_snapshot<R: Runtime>(
     app: &tauri::AppHandle<R>,
-    group_id: &str,
-    group_name: &str,
-    platforms: &[PlatformId],
-    lang: &str,
+    platform: &TrayMenuSnapshotPlatform,
 ) -> Result<Submenu<R>, tauri::Error> {
-    if let [platform] = platforms {
-        return build_platform_details_submenu(
-            app,
-            &format!("group:{}:submenu", group_id),
-            group_name,
-            *platform,
-            lang,
-        );
-    }
-
-    let mut submenus: Vec<Submenu<R>> = Vec::new();
-    for platform in platforms {
-        submenus.push(build_platform_submenu(app, *platform, lang)?);
-    }
-
-    let refs: Vec<&dyn IsMenuItem<R>> = submenus
-        .iter()
-        .map(|submenu| submenu as &dyn IsMenuItem<R>)
-        .collect();
-
-    Submenu::with_id_and_items(
+    let mut items: Vec<MenuItem<R>> = Vec::new();
+    items.push(MenuItem::with_id(
         app,
-        format!("group:{}:submenu", group_id),
-        group_name,
+        format!("platform:{}:account", platform.platform_id),
+        &platform.account,
         true,
-        &refs,
-    )
+        None::<&str>,
+    )?);
+    for (idx, line) in platform.quota_lines.iter().enumerate() {
+        items.push(MenuItem::with_id(
+            app,
+            format!("platform:{}:quota:{}", platform.platform_id, idx),
+            line,
+            true,
+            None::<&str>,
+        )?);
+    }
+    let refs: Vec<&dyn IsMenuItem<R>> = items
+        .iter()
+        .map(|item| item as &dyn IsMenuItem<R>)
+        .collect();
+    Submenu::with_id_and_items(app, &platform.submenu_id, &platform.title, true, &refs)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn resolve_tray_entries() -> Vec<TrayMenuEntry> {
     let layout = crate::modules::tray_layout::load_tray_layout();
     let visible = sanitize_platform_list(&layout.tray_platform_ids);
+    // 被隐藏或被禁用的平台都不出现在托盘菜单中，也不触发其账号读取/修复
+    let hidden_set: HashSet<PlatformId> = layout
+        .hidden_platform_ids
+        .iter()
+        .chain(layout.disabled_platform_ids.iter())
+        .filter_map(|p| PlatformId::from_str(p.trim()))
+        .collect();
+    let visible = visible
+        .into_iter()
+        .filter(|p| !hidden_set.contains(p))
+        .collect::<Vec<_>>();
     let visible_set: HashSet<PlatformId> = visible.iter().copied().collect();
 
     if visible_set.is_empty() {
@@ -553,74 +995,50 @@ fn parse_group_entry_id(raw: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_platform_submenu<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    platform: PlatformId,
-    lang: &str,
-) -> Result<Submenu<R>, tauri::Error> {
-    build_platform_details_submenu(
-        app,
-        &format!("platform:{}:submenu", platform.as_str()),
-        platform.title(),
-        platform,
-        lang,
-    )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_platform_details_submenu<R: Runtime>(
-    app: &tauri::AppHandle<R>,
-    submenu_id: &str,
-    title: &str,
-    platform: PlatformId,
-    lang: &str,
-) -> Result<Submenu<R>, tauri::Error> {
-    let info = get_account_display_info(platform, lang);
-    let mut items: Vec<MenuItem<R>> = Vec::new();
-
-    items.push(MenuItem::with_id(
-        app,
-        format!("platform:{}:account", platform.as_str()),
-        info.account,
-        true,
-        None::<&str>,
-    )?);
-
-    for (idx, line) in info.quota_lines.iter().enumerate() {
-        items.push(MenuItem::with_id(
-            app,
-            format!("platform:{}:quota:{}", platform.as_str(), idx),
-            line,
-            true,
-            None::<&str>,
-        )?);
-    }
-
-    let refs: Vec<&dyn IsMenuItem<R>> = items
-        .iter()
-        .map(|item| item as &dyn IsMenuItem<R>)
-        .collect();
-
-    Submenu::with_id_and_items(app, submenu_id, title, true, &refs)
-}
-
-#[cfg(not(target_os = "macos"))]
 fn get_account_display_info(platform: PlatformId, lang: &str) -> AccountDisplayInfo {
     match platform {
         PlatformId::Antigravity => build_antigravity_display_info(lang),
+        PlatformId::T3Code => tray_t3code::build_t3code_display_info(lang),
+        PlatformId::Orca => tray_t3code::build_orca_display_info(lang),
         PlatformId::Codex => build_codex_display_info(lang),
+        PlatformId::Claude => build_claude_display_info(lang, true),
         PlatformId::Zed => build_zed_display_info(lang),
         PlatformId::GitHubCopilot => build_github_copilot_display_info(lang),
         PlatformId::Windsurf => build_windsurf_display_info(lang),
         PlatformId::Kiro => build_kiro_display_info(lang),
         PlatformId::Cursor => build_cursor_display_info(lang),
-        PlatformId::Gemini => build_gemini_display_info(lang),
+        PlatformId::Grok => build_grok_display_info(lang),
         PlatformId::Codebuddy => build_codebuddy_display_info(lang),
         PlatformId::CodebuddyCn => build_codebuddy_cn_display_info(lang),
+        PlatformId::QoderCn => build_qoder_cn_display_info(lang),
         PlatformId::Qoder => build_qoder_display_info(lang),
-        PlatformId::Trae => build_trae_display_info(lang),
+        PlatformId::Zcode => build_zcode_display_info(lang),
+        PlatformId::Trae | PlatformId::TraeSolo | PlatformId::TraeCn | PlatformId::TraeSoloCn => {
+            build_trae_display_info(lang, platform)
+        }
         PlatformId::Workbuddy => build_workbuddy_display_info(lang),
+        PlatformId::MinimaxCode => build_minimax_code_display_info(lang),
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_antigravity_summary_window_lines(
+    lang: &str,
+    quota: &crate::models::quota::QuotaData,
+) -> Vec<String> {
+    crate::modules::quota::resolve_antigravity_summary_windows(lang, quota)
+        .into_iter()
+        .map(|window| {
+            let reset_ts = parse_model_reset_ts(&window.reset_time);
+            let reset_text = reset_ts.map(|ts| format_reset_time_from_ts(lang, Some(ts)));
+            format_quota_line(
+                lang,
+                &window.label,
+                &format_percent_text(window.percentage),
+                reset_text.as_deref(),
+            )
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -628,11 +1046,22 @@ fn build_antigravity_display_info(lang: &str) -> AccountDisplayInfo {
     match crate::modules::account::get_current_account() {
         Ok(Some(account)) => {
             let quota_lines = if let Some(quota) = &account.quota {
-                let grouped_lines = build_antigravity_group_quota_lines(lang, &quota.models);
-                if grouped_lines.is_empty() {
-                    build_model_quota_lines(lang, &quota.models)
+                let effective_quota = if account.disabled {
+                    quota.clone()
                 } else {
-                    grouped_lines
+                    quota.effective_now()
+                };
+                let window_lines = build_antigravity_summary_window_lines(lang, &effective_quota);
+                if !window_lines.is_empty() {
+                    window_lines
+                } else {
+                    let grouped_lines =
+                        build_antigravity_group_quota_lines(lang, &effective_quota.models);
+                    if grouped_lines.is_empty() {
+                        build_model_quota_lines(lang, &effective_quota.models)
+                    } else {
+                        grouped_lines
+                    }
                 }
             } else {
                 vec![get_text("loading", lang)]
@@ -652,6 +1081,29 @@ fn build_antigravity_display_info(lang: &str) -> AccountDisplayInfo {
 #[cfg(not(target_os = "macos"))]
 fn normalize_antigravity_model_for_match(value: &str) -> String {
     let normalized = value.trim().to_lowercase();
+    if normalized.starts_with("gemini-4-carbon")
+        || matches!(
+            normalized.as_str(),
+            "carbon:weekly" | "gemini-carbon-wtu-weekly"
+        )
+    {
+        return "gemini-4-carbon".into();
+    }
+    if normalized.starts_with("gemini-4-argon") {
+        return "gemini-4-argon".into();
+    }
+    if normalized.starts_with("gemini-3.8-flash") {
+        return "gemini-3.8-flash".into();
+    }
+    if normalized.starts_with("gemini-4-hydrogen") {
+        return "gemini-4-hydrogen".into();
+    }
+    if normalized.starts_with("claude-sonnet-5-5") {
+        return "claude-sonnet-5-5".into();
+    }
+    if normalized.starts_with("claude-opus-5-5") {
+        return "claude-opus-5-5".into();
+    }
     if normalized.is_empty() {
         return normalized;
     }
@@ -709,7 +1161,7 @@ fn build_antigravity_group_quota_lines(
     models: &[crate::models::quota::ModelQuota],
 ) -> Vec<String> {
     let settings = crate::modules::group_settings::load_group_settings();
-    let ordered_groups = settings.get_ordered_groups(Some(3));
+    let ordered_groups = settings.get_ordered_groups(None);
     if ordered_groups.is_empty() {
         return Vec::new();
     }
@@ -755,6 +1207,9 @@ fn build_antigravity_group_quota_lines(
             &format_percent_text(avg_percentage),
             reset_text.as_deref(),
         ));
+        if lines.len() >= 3 {
+            break;
+        }
     }
 
     lines
@@ -837,7 +1292,14 @@ fn build_codex_display_info(lang: &str) -> AccountDisplayInfo {
         }
 
         AccountDisplayInfo {
-            account: format!("📧 {}", account.email),
+            account: format!(
+                "📧 {}",
+                account.display_name(&crate::modules::i18n::translate(
+                    lang,
+                    "common.apiKeyAccount",
+                    &[]
+                )),
+            ),
             quota_lines,
         }
     } else {
@@ -845,6 +1307,86 @@ fn build_codex_display_info(lang: &str) -> AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_claude_desktop_account(account: &crate::models::claude::ClaudeAccount) -> bool {
+    matches!(
+        account.auth_mode,
+        crate::models::claude::ClaudeAuthMode::DesktopOAuth
+            | crate::models::claude::ClaudeAuthMode::DesktopGateway
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_claude_display_info(lang: &str, desktop: bool) -> AccountDisplayInfo {
+    let accounts = crate::modules::claude_account::list_accounts()
+        .into_iter()
+        .filter(|account| is_claude_desktop_account(account) == desktop)
+        .collect::<Vec<_>>();
+    let current_platform = if desktop {
+        "claude_desktop_account"
+    } else {
+        "claude_code_account"
+    };
+    let Some(account) = crate::modules::claude_account::resolve_current_account_for_platform(
+        current_platform,
+        &accounts,
+    ) else {
+        return AccountDisplayInfo {
+            account: format!("📧 {}", get_text("not_logged_in", lang)),
+            quota_lines: vec!["—".to_string()],
+        };
+    };
+
+    let mut quota_lines = Vec::new();
+    if let Some(plan) = first_non_empty(&[
+        account.plan_type.as_deref(),
+        account.organization_name.as_deref(),
+    ]) {
+        quota_lines.push(format!("{}: {}", get_text("plan", lang), plan));
+    }
+
+    if let Some(quota) = &account.quota {
+        // Default: used%. Remaining% is opt-in via user config (see claude_quota_display_remaining).
+        let show_remaining =
+            crate::modules::config::get_user_config().claude_quota_display_remaining;
+        let five_hour = quota.five_hour_percentage.clamp(0, 100);
+        let seven_day = quota.seven_day_percentage.clamp(0, 100);
+        let five_display = if show_remaining {
+            (100 - five_hour).clamp(0, 100)
+        } else {
+            five_hour
+        };
+        let seven_display = if show_remaining {
+            (100 - seven_day).clamp(0, 100)
+        } else {
+            seven_day
+        };
+        quota_lines.push(format_quota_line(
+            lang,
+            &get_text("claude_current_session", lang),
+            &format_percent_text(five_display),
+            Some(&format_reset_time_from_ts(lang, quota.five_hour_reset_time)),
+        ));
+        quota_lines.push(format_quota_line(
+            lang,
+            &get_text("claude_current_week_all_models", lang),
+            &format_percent_text(seven_display),
+            Some(&format_reset_time_from_ts(lang, quota.seven_day_reset_time)),
+        ));
+    } else if let Some(error) = &account.quota_error {
+        quota_lines.push(error.message.clone());
+    }
+
+    if quota_lines.is_empty() {
+        quota_lines.push(get_text("loading", lang));
+    }
+
+    AccountDisplayInfo {
+        account: format!("📧 {}", account.email),
+        quota_lines,
     }
 }
 
@@ -995,7 +1537,14 @@ fn build_cursor_display_info(lang: &str) -> AccountDisplayInfo {
     let usage = read_cursor_tray_usage(&account);
     let reset_text = format_reset_time_from_ts(lang, usage.reset_ts);
 
-    if let Some(total_used) = usage.total_used_percent {
+    if usage.weekly {
+        let label = crate::modules::i18n::translate(lang, "cursor.quota.weeklyUsage", &[]);
+        let used = usage
+            .total_used_percent
+            .map(format_percent_text)
+            .unwrap_or_else(|| "—".to_owned());
+        quota_lines.push(format_quota_line(lang, &label, &used, Some(&reset_text)));
+    } else if let Some(total_used) = usage.total_used_percent {
         quota_lines.push(format_quota_line(
             lang,
             "Total",
@@ -1025,6 +1574,10 @@ fn build_cursor_display_info(lang: &str) -> AccountDisplayInfo {
     if let Some(on_demand_text) = usage.on_demand_text {
         quota_lines.push(format!("On-Demand: {}", on_demand_text));
     }
+    if let Some(cents) = usage.paid_monthly_cents {
+        let label = crate::modules::i18n::translate(lang, "cursor.quota.additionalMonthlyUsed", &[]);
+        quota_lines.push(format!("{label}: ${:.2}", cents as f64 / 100.0));
+    }
 
     if quota_lines.is_empty() {
         quota_lines.push(get_text("loading", lang));
@@ -1041,126 +1594,16 @@ fn build_cursor_display_info(lang: &str) -> AccountDisplayInfo {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn parse_gemini_remaining_percent(value: Option<&serde_json::Value>) -> Option<i32> {
-    let raw = value?;
-    if let Some(v) = raw.as_f64() {
-        if v.is_finite() {
-            return Some((v * 100.0).round().clamp(0.0, 100.0) as i32);
-        }
-    }
-    if let Some(text) = raw.as_str() {
-        if let Ok(v) = text.trim().parse::<f64>() {
-            if v.is_finite() {
-                return Some((v * 100.0).round().clamp(0.0, 100.0) as i32);
-            }
-        }
-    }
-    None
-}
-
-#[derive(Debug, Clone)]
-#[cfg(not(target_os = "macos"))]
-struct GeminiBucketRemaining {
-    model_id: String,
-    remaining_percent: i32,
-    reset_at: Option<i64>,
-}
-
-#[cfg(not(target_os = "macos"))]
-fn collect_gemini_bucket_remaining(
-    account: &crate::models::gemini::GeminiAccount,
-) -> Vec<GeminiBucketRemaining> {
-    let Some(raw) = account.gemini_usage_raw.as_ref() else {
-        return Vec::new();
-    };
-    let Some(buckets) = raw.get("buckets").and_then(|item| item.as_array()) else {
-        return Vec::new();
-    };
-
-    let mut values = Vec::new();
-    for bucket in buckets {
-        let model_id = bucket
-            .get("modelId")
-            .and_then(|item| item.as_str())
-            .map(|item| item.trim())
-            .filter(|item| !item.is_empty())
-            .map(|item| item.to_string());
-        let remaining = parse_gemini_remaining_percent(bucket.get("remainingFraction"));
-        let reset_at = bucket.get("resetTime").and_then(parse_timestamp_like);
-        let (Some(model_id), Some(remaining)) = (model_id, remaining) else {
-            continue;
-        };
-        values.push(GeminiBucketRemaining {
-            model_id,
-            remaining_percent: remaining,
-            reset_at,
-        });
-    }
-
-    values.sort_by(|a, b| a.model_id.cmp(&b.model_id));
-    values
-}
-
-#[cfg(not(target_os = "macos"))]
-fn pick_lowest_gemini_bucket<'a, F>(
-    buckets: &'a [GeminiBucketRemaining],
-    matcher: F,
-) -> Option<&'a GeminiBucketRemaining>
-where
-    F: Fn(&str) -> bool,
-{
-    let mut matched = buckets.iter().filter(|bucket| matcher(&bucket.model_id));
-    let mut best = matched.next()?;
-    for current in matched {
-        if current.remaining_percent < best.remaining_percent {
-            best = current;
-            continue;
-        }
-        if current.remaining_percent > best.remaining_percent {
-            continue;
-        }
-        match (best.reset_at, current.reset_at) {
-            (None, Some(_)) => best = current,
-            (Some(_), None) => {}
-            (Some(best_ts), Some(current_ts)) if current_ts < best_ts => best = current,
-            _ => {}
-        }
-    }
-    Some(best)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn normalize_gemini_plan_label(raw_plan: &str) -> &'static str {
-    let lower = raw_plan.trim().to_lowercase();
-    if lower.is_empty() {
-        return "UNKNOWN";
-    }
-    if lower.contains("ultra") {
-        return "ULTRA";
-    }
-    if lower == "standard-tier" {
-        return "FREE";
-    }
-    if lower.contains("pro") || lower.contains("premium") {
-        return "PRO";
-    }
-    if lower == "free-tier" || lower.contains("free") {
-        return "FREE";
-    }
-    "UNKNOWN"
-}
-
-#[cfg(not(target_os = "macos"))]
-fn resolve_gemini_current_account(
-    accounts: &[crate::models::gemini::GeminiAccount],
-) -> Option<crate::models::gemini::GeminiAccount> {
-    crate::modules::gemini_account::resolve_current_account(accounts)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_gemini_display_info(lang: &str) -> AccountDisplayInfo {
-    let accounts = crate::modules::gemini_account::list_accounts();
-    let Some(account) = resolve_gemini_current_account(&accounts) else {
+fn build_grok_display_info(lang: &str) -> AccountDisplayInfo {
+    let accounts = crate::modules::grok_account::list_accounts_checked().unwrap_or_default();
+    let current_id = crate::modules::grok_account::current_account_id()
+        .ok()
+        .flatten();
+    let account = current_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|account| account.id == id))
+        .or_else(|| accounts.iter().max_by_key(|account| account.last_used));
+    let Some(account) = account else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -1168,48 +1611,38 @@ fn build_gemini_display_info(lang: &str) -> AccountDisplayInfo {
     };
 
     let mut quota_lines = Vec::new();
-
-    if let Some(plan) = first_non_empty(&[account.plan_name.as_deref(), account.tier_id.as_deref()])
+    if let Some(plan) = account
+        .plan_type
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
     {
-        quota_lines.push(format!("Plan: {}", normalize_gemini_plan_label(plan)));
+        quota_lines.push(format!("{}: {}", get_text("plan", lang), plan));
     }
-
-    let buckets = collect_gemini_bucket_remaining(&account);
-    let pro_bucket =
-        pick_lowest_gemini_bucket(&buckets, |model_id| model_id.to_lowercase().contains("pro"));
-    let flash_bucket = pick_lowest_gemini_bucket(&buckets, |model_id| {
-        model_id.to_lowercase().contains("flash")
-    });
-
-    for (label, bucket) in [("Pro", pro_bucket), ("Flash", flash_bucket)] {
-        let value_text = if let Some(item) = bucket {
-            format!("{}% {}", item.remaining_percent, get_text("left", lang))
-        } else {
-            "--".to_string()
-        };
-        let reset_text = if let Some(item) = bucket {
-            format_reset_time_from_ts(lang, item.reset_at)
-        } else {
-            get_text("reset_unknown", lang)
-        };
-        quota_lines.push(format_quota_line(
-            lang,
-            label,
-            &value_text,
-            Some(&reset_text),
-        ));
+    if let Some(quota) = account.quota.as_ref() {
+        if let Some(used) = quota.weekly_limit_percent {
+            quota_lines.push(format!(
+                "{}: {:.0}% {}",
+                crate::modules::i18n::translate(lang, "grok.quota.weekly", &[]),
+                (100.0 - used.clamp(0.0, 100.0)),
+                get_text("left", lang)
+            ));
+        }
+        for product in quota.products.iter().take(3) {
+            if let Some(used) = product.usage_percent {
+                quota_lines.push(format!(
+                    "{}: {:.0}% {}",
+                    product.product,
+                    (100.0 - used.clamp(0.0, 100.0)),
+                    get_text("left", lang)
+                ));
+            }
+        }
     }
-
     if quota_lines.is_empty() {
         quota_lines.push(get_text("loading", lang));
     }
-
     AccountDisplayInfo {
-        account: format!(
-            "📧 {}",
-            first_non_empty(&[Some(account.email.as_str()), Some(account.id.as_str())])
-                .unwrap_or("—")
-        ),
+        account: format!("📧 {}", account.email),
         quota_lines,
     }
 }
@@ -1411,6 +1844,74 @@ fn build_workbuddy_usage_status_line(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn build_minimax_code_display_info(lang: &str) -> AccountDisplayInfo {
+    let accounts = crate::modules::minimax_code_account::list_accounts();
+    build_minimax_code_family_display_info(lang, resolve_minimax_code_current_account(&accounts))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_minimax_code_family_display_info(
+    lang: &str,
+    account: Option<crate::models::minimax_code::MinimaxCodeAccount>,
+) -> AccountDisplayInfo {
+    let Some(account) = account else {
+        return AccountDisplayInfo {
+            account: format!("📧 {}", get_text("not_logged_in", lang)),
+            quota_lines: vec!["—".to_string()],
+        };
+    };
+
+    let display_email = first_non_empty(&[
+        Some(account.email.as_str()),
+        account.nickname.as_deref(),
+        account.uid.as_deref(),
+        Some(account.id.as_str()),
+    ])
+    .unwrap_or("—");
+
+    AccountDisplayInfo {
+        account: format!("📧 {}", display_email),
+        quota_lines: vec![build_minimax_code_usage_status_line(lang, &account)],
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_minimax_code_usage_status_line(
+    lang: &str,
+    account: &crate::models::minimax_code::MinimaxCodeAccount,
+) -> String {
+    let label = get_text("plan", lang);
+    let value = account
+        .plan_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            account
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("--");
+    format!("{}: {}", label, value)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_minimax_code_current_account(
+    accounts: &[crate::models::minimax_code::MinimaxCodeAccount],
+) -> Option<crate::models::minimax_code::MinimaxCodeAccount> {
+    crate::modules::minimax_code_account::resolve_current_account_id(accounts).and_then(
+        |account_id| {
+            accounts
+                .iter()
+                .find(|account| account.id == account_id)
+                .cloned()
+        },
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn build_usage_status_line(
     lang: &str,
     dosage_notify_code: Option<&str>,
@@ -1522,9 +2023,34 @@ fn json_as_f64(value: &serde_json::Value) -> Option<f64> {
 
 #[cfg(not(target_os = "macos"))]
 fn build_qoder_display_info(lang: &str) -> AccountDisplayInfo {
+    qoder_display_info(current_qoder_account(), lang)
+}
+
+/// Qoder CN 的菜单栏卡片：取数与全球版一致，只是账号来自 CN 存储。
+#[cfg(not(target_os = "macos"))]
+fn build_qoder_cn_display_info(lang: &str) -> AccountDisplayInfo {
+    qoder_display_info(current_qoder_cn_account(), lang)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_qoder_account() -> Option<crate::models::qoder::QoderAccount> {
     let accounts = crate::modules::qoder_account::list_accounts();
-    let account = crate::modules::qoder_account::resolve_current_account_id(&accounts)
-        .and_then(|account_id| accounts.iter().find(|item| item.id == account_id).cloned());
+    crate::modules::qoder_account::resolve_current_account_id(&accounts)
+        .and_then(|account_id| accounts.iter().find(|item| item.id == account_id).cloned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_qoder_cn_account() -> Option<crate::models::qoder::QoderAccount> {
+    let accounts = crate::modules::qoder_native::list_accounts();
+    let current = crate::modules::qoder_native::resolve_current_account_id(&accounts)?;
+    accounts.into_iter().find(|account| account.id == current)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn qoder_display_info(
+    account: Option<crate::models::qoder::QoderAccount>,
+    lang: &str,
+) -> AccountDisplayInfo {
 
     let Some(account) = account else {
         return AccountDisplayInfo {
@@ -1659,6 +2185,87 @@ fn build_qoder_display_info(lang: &str) -> AccountDisplayInfo {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn build_zcode_display_info(lang: &str) -> AccountDisplayInfo {
+    let accounts = crate::modules::zcode_account::list_accounts_checked().unwrap_or_default();
+    let current_id = crate::modules::zcode_account::current_account_id()
+        .ok()
+        .flatten();
+    let account = current_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|item| item.id == id))
+        .cloned()
+        .or_else(|| {
+            accounts
+                .iter()
+                .max_by_key(|item| item.last_used.max(item.created_at))
+                .cloned()
+        });
+
+    let Some(account) = account else {
+        return AccountDisplayInfo {
+            account: format!("📧 {}", get_text("not_logged_in", lang)),
+            quota_lines: vec!["—".to_string()],
+        };
+    };
+
+    let display = if account.email.trim().is_empty()
+        || account.email.eq_ignore_ascii_case("unknown@zcode.local")
+    {
+        first_non_empty(&[
+            account.display_name.as_deref(),
+            account.user_id.as_deref(),
+            Some(account.id.as_str()),
+        ])
+        .unwrap_or("—")
+    } else {
+        account.email.as_str()
+    };
+    let mut quota_lines = Vec::new();
+    if let Some(plan) = account
+        .plan_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        quota_lines.push(format!("{}: {}", get_text("plan", lang), plan));
+    }
+    if let Some(balances) = account
+        .quota_raw
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+    {
+        for balance in balances {
+            let name = balance
+                .get("show_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ZCode");
+            let used = balance
+                .get("used_units")
+                .and_then(json_as_f64)
+                .unwrap_or(0.0);
+            let total = balance
+                .get("total_units")
+                .and_then(json_as_f64)
+                .unwrap_or(0.0);
+            quota_lines.push(format!(
+                "{}: {} / {}",
+                name,
+                format_quota_number(used),
+                format_quota_number(total)
+            ));
+        }
+    }
+    if quota_lines.is_empty() {
+        quota_lines.push("—".to_string());
+    }
+
+    AccountDisplayInfo {
+        account: format!("📧 {}", display),
+        quota_lines,
+    }
+}
+
 /// Qoder quota bucket parsed from nested JSON
 #[cfg(not(target_os = "macos"))]
 struct QoderQuotaBucket {
@@ -1696,19 +2303,20 @@ fn parse_qoder_quota_bucket(
         })
         .or_else(|| fallback.and_then(|(_, t, _)| *t));
 
-    let percentage = raw
-        .as_ref()
-        .and_then(|r| {
-            json_first_f64(&[
-                r.get("percentage").and_then(json_as_f64),
-                r.get("usagePercent").and_then(json_as_f64),
-                r.get("usage_percentage").and_then(json_as_f64),
-            ])
-        })
-        .or_else(|| match (total, used) {
-            (Some(t), Some(u)) if t > 0.0 => Some((u / t) * 100.0),
-            _ => None,
-        });
+    // Credits are authoritative when present, and a reported ratio has to be
+    // converted to percent points before it reaches the tray label.
+    let percentage = crate::modules::qoder_usage::derived_percent(used, total).or_else(|| {
+        raw.as_ref()
+            .and_then(|r| {
+                json_first_f64(&[
+                    r.get("percentage").and_then(json_as_f64),
+                    r.get("usagePercent").and_then(json_as_f64),
+                    r.get("usage_percentage").and_then(json_as_f64),
+                ])
+            })
+            .map(crate::modules::qoder_usage::percent_points)
+            .or_else(|| fallback.and_then(|(_, _, percentage)| *percentage))
+    });
 
     QoderQuotaBucket {
         used,
@@ -1793,9 +2401,9 @@ fn json_first_f64(values: &[Option<f64>]) -> Option<f64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn build_trae_display_info(lang: &str) -> AccountDisplayInfo {
+fn build_trae_display_info(lang: &str, platform: PlatformId) -> AccountDisplayInfo {
     let accounts = crate::modules::trae_account::list_accounts();
-    let Some(account) = resolve_trae_current_account(&accounts) else {
+    let Some(account) = resolve_trae_current_account(&accounts, platform) else {
         return AccountDisplayInfo {
             account: format!("📧 {}", get_text("not_logged_in", lang)),
             quota_lines: vec!["—".to_string()],
@@ -2018,11 +2626,13 @@ fn extract_trae_usage(account: &crate::models::trae::TraeAccount) -> Option<Trae
 #[derive(Debug, Clone, Default)]
 #[cfg(not(target_os = "macos"))]
 struct CursorTrayUsage {
+    weekly: bool,
     total_used_percent: Option<i32>,
     auto_used_percent: Option<i32>,
     api_used_percent: Option<i32>,
     reset_ts: Option<i64>,
     on_demand_text: Option<String>,
+    paid_monthly_cents: Option<i64>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2093,6 +2703,15 @@ fn format_cursor_dollars(cents: f64) -> String {
 
 #[cfg(not(target_os = "macos"))]
 fn read_cursor_tray_usage(account: &crate::models::cursor::CursorAccount) -> CursorTrayUsage {
+    if let Some(weekly) = crate::modules::cursor_account::read_weekly_tray_usage(account) {
+        return CursorTrayUsage {
+            weekly: true,
+            total_used_percent: weekly.used_percent,
+            reset_ts: weekly.reset_at,
+            paid_monthly_cents: weekly.paid_monthly_cents,
+            ..CursorTrayUsage::default()
+        };
+    }
     let Some(raw) = account.cursor_usage_raw.as_ref() else {
         return CursorTrayUsage::default();
     };
@@ -2229,6 +2848,7 @@ fn read_cursor_tray_usage(account: &crate::models::cursor::CursorAccount) -> Cur
         api_used_percent: api_direct.map(clamp_cursor_percent),
         reset_ts,
         on_demand_text,
+        ..CursorTrayUsage::default()
     }
 }
 
@@ -2292,13 +2912,17 @@ fn resolve_cursor_current_account(
 #[cfg(not(target_os = "macos"))]
 fn resolve_trae_current_account(
     accounts: &[crate::models::trae::TraeAccount],
+    platform: PlatformId,
 ) -> Option<crate::models::trae::TraeAccount> {
-    crate::modules::trae_account::resolve_current_account_id(accounts).and_then(|account_id| {
-        accounts
-            .iter()
-            .find(|account| account.id == account_id)
-            .cloned()
-    })
+    let platform_kind =
+        crate::modules::trae_account::TraePlatformKind::parse(Some(platform.as_str())).ok()?;
+    crate::modules::trae_account::resolve_current_account_id_for_platform(accounts, platform_kind)
+        .and_then(|account_id| {
+            accounts
+                .iter()
+                .find(|account| account.id == account_id)
+                .cloned()
+        })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2597,16 +3221,35 @@ fn get_quota_snapshot<'a>(
     key: &str,
 ) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
     let snapshots = quota_snapshots.and_then(|value| value.as_object())?;
-    let primary = snapshots.get(key).and_then(|snapshot| snapshot.as_object());
-    if primary.is_some() {
-        return primary;
-    }
-    if key == "premium_interactions" {
+    if matches!(key, "premium_models" | "premium_interactions") {
         return snapshots
             .get("premium_models")
+            .or_else(|| snapshots.get("premium_interactions"))
             .and_then(|snapshot| snapshot.as_object());
     }
-    None
+    snapshots.get(key).and_then(|snapshot| snapshot.as_object())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_without_displayable_quota(
+    snapshot: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    let Some(data) = snapshot else {
+        return false;
+    };
+    if data.get("unlimited").and_then(|value| value.as_bool()) == Some(true) {
+        return false;
+    }
+
+    let entitlement = data.get("entitlement").and_then(parse_json_number);
+    if entitlement.map(|value| value < 0.0).unwrap_or(false) {
+        return false;
+    }
+    if let Some(value) = entitlement {
+        return value <= 0.0;
+    }
+
+    data.get("has_quota").and_then(|value| value.as_bool()) == Some(false)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2623,6 +3266,10 @@ fn entitlement_from_snapshot(
 fn remaining_from_snapshot(
     snapshot: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Option<f64> {
+    if snapshot_without_displayable_quota(snapshot) {
+        return None;
+    }
+
     if let Some(remaining) = snapshot
         .and_then(|data| data.get("remaining"))
         .and_then(parse_json_number)
@@ -2669,6 +3316,9 @@ fn used_percent_from_snapshot(
         == Some(true)
     {
         return Some(0);
+    }
+    if snapshot_without_displayable_quota(snapshot) {
+        return None;
     }
 
     let entitlement = snapshot
@@ -3223,6 +3873,7 @@ fn handle_menu_event<R: Runtime>(app: &tauri::AppHandle<R>, event: tauri::menu::
         }
         menu_ids::QUIT => {
             info!("[Tray] 用户选择退出应用");
+            crate::modules::floating_card_window::request_app_exit();
             app.exit(0);
         }
         _ => {
@@ -3245,7 +3896,7 @@ fn handle_menu_event<R: Runtime>(app: &tauri::AppHandle<R>, event: tauri::menu::
                         app, "overview",
                     )
                 {
-                    logger::log_warn(&format!("[Tray] 打开 Antigravity 总览失败: {}", err));
+                    logger::log_warn(&format!("[Tray] 打开 Antigravity IDE 总览失败: {}", err));
                 }
             } else if id.starts_with("codex_") {
                 if let Err(err) =
@@ -3268,293 +3919,13 @@ fn parse_platform_from_menu_id(id: &str) -> Option<PlatformId> {
     PlatformId::from_str(parts.next()?)
 }
 
-/// 处理托盘图标事件
-fn handle_tray_event<R: Runtime>(tray: &TrayIcon<R>, event: TrayIconEvent) {
-    match event {
-        TrayIconEvent::Click {
-            button,
-            button_state,
-            rect: _rect,
-            ..
-        } => {
-            #[cfg(target_os = "macos")]
-            {
-                if button == MouseButton::Left {
-                    if let Err(err) =
-                        crate::modules::floating_card_window::show_main_window(tray.app_handle())
-                    {
-                        logger::log_warn(&format!("[Tray] 左键恢复主窗口失败: {}", err));
-                    }
-                    return;
-                }
+/// 请求更新托盘菜单（合并同一时间窗内的重复请求）
+///
+/// Rebuilding the menu re-reads every platform's account library from disk, so
+/// the ~120 call sites that fire on any account mutation must not each pay for
+/// one: a single quota refresh sweep touches a dozen platforms and used to queue
+/// a dozen full rebuilds. Requests are collapsed into one trailing rebuild, then
+/// native menu construction is applied in a single UI-thread pass.
+include!("tray_menu_rebuild.rs");
 
-                if button == MouseButton::Right && button_state == MouseButtonState::Down {
-                    let app = tray.app_handle().clone();
-                    let app_for_menu = app.clone();
-                    let _ = app.run_on_main_thread(move || {
-                        crate::modules::macos_native_menu::toggle_tray_menu(&app_for_menu, _rect);
-                    });
-                }
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            if button == MouseButton::Left && button_state == MouseButtonState::Up {
-                if let Err(err) =
-                    crate::modules::floating_card_window::show_main_window(tray.app_handle())
-                {
-                    logger::log_warn(&format!("[Tray] 左键恢复主窗口失败: {}", err));
-                }
-            }
-        }
-        TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } => {
-            #[cfg(target_os = "macos")]
-            {
-                return;
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            if let Err(err) =
-                crate::modules::floating_card_window::show_main_window(tray.app_handle())
-            {
-                logger::log_warn(&format!("[Tray] 双击恢复主窗口失败: {}", err));
-            }
-        }
-        _ => {}
-    }
-}
-
-/// 更新托盘菜单
-pub fn update_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app;
-        if !MACOS_TRAY_SKIP_LOGGED.swap(true, Ordering::Relaxed) {
-            logger::log_info("[Tray] macOS 原生菜单模式，跳过 Tauri 托盘菜单更新");
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let menu = build_tray_menu(app).map_err(|e| e.to_string())?;
-        tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
-        logger::log_info("[Tray] 托盘菜单已更新");
-    }
-    Ok(())
-}
-
-/// 获取本地化文本
-#[cfg(not(target_os = "macos"))]
-fn get_text(key: &str, lang: &str) -> String {
-    match (key, lang) {
-        // 简体中文
-        ("show_window", "zh-cn") => "显示主窗口".to_string(),
-        ("show_floating_card", "zh-cn") => "显示悬浮卡片".to_string(),
-        ("refresh_quota", "zh-cn") => "🔄 刷新配额".to_string(),
-        ("settings", "zh-cn") => "⚙️ 设置...".to_string(),
-        ("quit", "zh-cn") => "❌ 退出".to_string(),
-        ("not_logged_in", "zh-cn") => "未登录".to_string(),
-        ("loading", "zh-cn") => "加载中...".to_string(),
-        ("reset", "zh-cn") => "重置".to_string(),
-        ("reset_done", "zh-cn") => "已重置".to_string(),
-        ("reset_unknown", "zh-cn") => "重置时间未知".to_string(),
-        ("left", "zh-cn") => "剩余".to_string(),
-        ("usage_status", "zh-cn") => "用量状态".to_string(),
-        ("plan", "zh-cn") => "订阅".to_string(),
-        ("token_spend", "zh-cn") => "Token 消耗".to_string(),
-        ("edit_predictions", "zh-cn") => "编辑预测".to_string(),
-        ("overdue_field", "zh-cn") => "是否欠费".to_string(),
-        ("overdue_yes", "zh-cn") => "是".to_string(),
-        ("overdue_no", "zh-cn") => "否".to_string(),
-        ("status_normal_short", "zh-cn") => "正常".to_string(),
-        ("included", "zh-cn") => "包含".to_string(),
-        ("ghcp_inline", "zh-cn") => "Inline".to_string(),
-        ("ghcp_chat", "zh-cn") => "Chat".to_string(),
-        ("ghcp_premium", "zh-cn") => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", "zh-cn") => "每日额度用量".to_string(),
-        ("windsurf_weekly_quota_usage", "zh-cn") => "每周额度用量".to_string(),
-        ("windsurf_extra_usage_balance", "zh-cn") => "额外用量余额".to_string(),
-        ("windsurf_credits_left", "zh-cn") => "剩余积分".to_string(),
-        ("windsurf_prompt_credits_left", "zh-cn") => "Prompt Credits".to_string(),
-        ("windsurf_addon_credits_available", "zh-cn") => "附加积分".to_string(),
-        ("subscription_reset", "zh-cn") => "订阅重置".to_string(),
-        ("more_platforms", "zh-cn") => "更多平台".to_string(),
-        ("no_platform_selected", "zh-cn") => "未选择托盘平台".to_string(),
-
-        // 繁体中文
-        ("show_window", "zh-tw") => "顯示主視窗".to_string(),
-        ("show_floating_card", "zh-tw") => "顯示懸浮卡片".to_string(),
-        ("refresh_quota", "zh-tw") => "🔄 重新整理配額".to_string(),
-        ("settings", "zh-tw") => "⚙️ 設定...".to_string(),
-        ("quit", "zh-tw") => "❌ 結束".to_string(),
-        ("not_logged_in", "zh-tw") => "未登入".to_string(),
-        ("loading", "zh-tw") => "載入中...".to_string(),
-        ("reset", "zh-tw") => "重置".to_string(),
-        ("reset_done", "zh-tw") => "已重置".to_string(),
-        ("reset_unknown", "zh-tw") => "重置時間未知".to_string(),
-        ("left", "zh-tw") => "剩餘".to_string(),
-        ("usage_status", "zh-tw") => "用量狀態".to_string(),
-        ("plan", "zh-tw") => "訂閱".to_string(),
-        ("token_spend", "zh-tw") => "Token 消耗".to_string(),
-        ("edit_predictions", "zh-tw") => "編輯預測".to_string(),
-        ("overdue_field", "zh-tw") => "是否欠費".to_string(),
-        ("overdue_yes", "zh-tw") => "是".to_string(),
-        ("overdue_no", "zh-tw") => "否".to_string(),
-        ("status_normal_short", "zh-tw") => "正常".to_string(),
-        ("included", "zh-tw") => "已包含".to_string(),
-        ("ghcp_inline", "zh-tw") => "Inline".to_string(),
-        ("ghcp_chat", "zh-tw") => "Chat".to_string(),
-        ("ghcp_premium", "zh-tw") => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", "zh-tw") => "每日額度用量".to_string(),
-        ("windsurf_weekly_quota_usage", "zh-tw") => "每週額度用量".to_string(),
-        ("windsurf_extra_usage_balance", "zh-tw") => "額外用量餘額".to_string(),
-        ("windsurf_credits_left", "zh-tw") => "剩餘積分".to_string(),
-        ("windsurf_prompt_credits_left", "zh-tw") => "Prompt Credits".to_string(),
-        ("windsurf_addon_credits_available", "zh-tw") => "附加積分".to_string(),
-        ("subscription_reset", "zh-tw") => "訂閱重置".to_string(),
-        ("more_platforms", "zh-tw") => "更多平台".to_string(),
-        ("no_platform_selected", "zh-tw") => "未選擇托盤平台".to_string(),
-
-        // 英文
-        ("show_window", "en") => "Show Window".to_string(),
-        ("show_floating_card", "en") => "Show Floating Card".to_string(),
-        ("refresh_quota", "en") => "🔄 Refresh Quota".to_string(),
-        ("settings", "en") => "⚙️ Settings...".to_string(),
-        ("quit", "en") => "❌ Quit".to_string(),
-        ("not_logged_in", "en") => "Not logged in".to_string(),
-        ("loading", "en") => "Loading...".to_string(),
-        ("reset", "en") => "Reset".to_string(),
-        ("reset_done", "en") => "Reset done".to_string(),
-        ("reset_unknown", "en") => "Reset time unknown".to_string(),
-        ("left", "en") => "left".to_string(),
-        ("usage_status", "en") => "Usage Status".to_string(),
-        ("plan", "en") => "Plan".to_string(),
-        ("token_spend", "en") => "Token Spend".to_string(),
-        ("edit_predictions", "en") => "Edit Predictions".to_string(),
-        ("overdue_field", "en") => "Overdue".to_string(),
-        ("overdue_yes", "en") => "Yes".to_string(),
-        ("overdue_no", "en") => "No".to_string(),
-        ("status_normal_short", "en") => "Normal".to_string(),
-        ("included", "en") => "Included".to_string(),
-        ("ghcp_inline", "en") => "Inline".to_string(),
-        ("ghcp_chat", "en") => "Chat".to_string(),
-        ("ghcp_premium", "en") => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", "en") => "Daily quota usage".to_string(),
-        ("windsurf_weekly_quota_usage", "en") => "Weekly quota usage".to_string(),
-        ("windsurf_extra_usage_balance", "en") => "Extra usage balance".to_string(),
-        ("windsurf_credits_left", "en") => "Credits left".to_string(),
-        ("windsurf_prompt_credits_left", "en") => "Prompt credits left".to_string(),
-        ("windsurf_addon_credits_available", "en") => "Add-on credits available".to_string(),
-        ("subscription_reset", "en") => "Subscription reset".to_string(),
-        ("more_platforms", "en") => "More platforms".to_string(),
-        ("no_platform_selected", "en") => "No tray platforms selected".to_string(),
-
-        // 日语
-        ("show_window", "ja") => "ウィンドウを表示".to_string(),
-        ("show_floating_card", "ja") => "フローティングカードを表示".to_string(),
-        ("refresh_quota", "ja") => "🔄 クォータを更新".to_string(),
-        ("settings", "ja") => "⚙️ 設定...".to_string(),
-        ("quit", "ja") => "❌ 終了".to_string(),
-        ("not_logged_in", "ja") => "未ログイン".to_string(),
-        ("loading", "ja") => "読み込み中...".to_string(),
-        ("reset", "ja") => "リセット".to_string(),
-        ("reset_done", "ja") => "リセット済み".to_string(),
-        ("reset_unknown", "ja") => "リセット時間不明".to_string(),
-        ("left", "ja") => "残り".to_string(),
-        ("usage_status", "ja") => "利用状況".to_string(),
-        ("plan", "ja") => "プラン".to_string(),
-        ("token_spend", "ja") => "Token Spend".to_string(),
-        ("edit_predictions", "ja") => "Edit Predictions".to_string(),
-        ("overdue_field", "ja") => "延滞有無".to_string(),
-        ("overdue_yes", "ja") => "はい".to_string(),
-        ("overdue_no", "ja") => "いいえ".to_string(),
-        ("status_normal_short", "ja") => "正常".to_string(),
-        ("included", "ja") => "含まれる".to_string(),
-        ("ghcp_inline", "ja") => "Inline".to_string(),
-        ("ghcp_chat", "ja") => "Chat".to_string(),
-        ("ghcp_premium", "ja") => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", "ja") => "日次クォータ使用量".to_string(),
-        ("windsurf_weekly_quota_usage", "ja") => "週次クォータ使用量".to_string(),
-        ("windsurf_extra_usage_balance", "ja") => "追加使用残高".to_string(),
-        ("windsurf_credits_left", "ja") => "残りクレジット".to_string(),
-        ("windsurf_prompt_credits_left", "ja") => "Prompt Credits".to_string(),
-        ("windsurf_addon_credits_available", "ja") => "追加クレジット".to_string(),
-        ("subscription_reset", "ja") => "サブスクリプションリセット".to_string(),
-        ("more_platforms", "ja") => "その他のプラットフォーム".to_string(),
-        ("no_platform_selected", "ja") => {
-            "トレイに表示するプラットフォームがありません".to_string()
-        }
-
-        // 俄语
-        ("show_window", "ru") => "Показать окно".to_string(),
-        ("show_floating_card", "ru") => "Показать плавающую карточку".to_string(),
-        ("refresh_quota", "ru") => "🔄 Обновить квоту".to_string(),
-        ("settings", "ru") => "⚙️ Настройки...".to_string(),
-        ("quit", "ru") => "❌ Выход".to_string(),
-        ("not_logged_in", "ru") => "Не авторизован".to_string(),
-        ("loading", "ru") => "Загрузка...".to_string(),
-        ("reset", "ru") => "Сброс".to_string(),
-        ("reset_done", "ru") => "Сброс выполнен".to_string(),
-        ("reset_unknown", "ru") => "Время сброса неизвестно".to_string(),
-        ("left", "ru") => "осталось".to_string(),
-        ("usage_status", "ru") => "Статус использования".to_string(),
-        ("plan", "ru") => "План".to_string(),
-        ("token_spend", "ru") => "Token Spend".to_string(),
-        ("edit_predictions", "ru") => "Edit Predictions".to_string(),
-        ("overdue_field", "ru") => "Есть задолженность".to_string(),
-        ("overdue_yes", "ru") => "Да".to_string(),
-        ("overdue_no", "ru") => "Нет".to_string(),
-        ("status_normal_short", "ru") => "Норма".to_string(),
-        ("included", "ru") => "Включено".to_string(),
-        ("ghcp_inline", "ru") => "Inline".to_string(),
-        ("ghcp_chat", "ru") => "Chat".to_string(),
-        ("ghcp_premium", "ru") => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", "ru") => "Дневная квота".to_string(),
-        ("windsurf_weekly_quota_usage", "ru") => "Недельная квота".to_string(),
-        ("windsurf_extra_usage_balance", "ru") => "Баланс доп. использования".to_string(),
-        ("windsurf_credits_left", "ru") => "Остаток кредитов".to_string(),
-        ("windsurf_prompt_credits_left", "ru") => "Prompt credits".to_string(),
-        ("windsurf_addon_credits_available", "ru") => "Доп. кредиты".to_string(),
-        ("subscription_reset", "ru") => "Сброс подписки".to_string(),
-        ("more_platforms", "ru") => "Другие платформы".to_string(),
-        ("no_platform_selected", "ru") => "Платформы для трея не выбраны".to_string(),
-
-        // 默认英文
-        ("show_window", _) => "Show Window".to_string(),
-        ("show_floating_card", _) => "Show Floating Card".to_string(),
-        ("refresh_quota", _) => "🔄 Refresh Quota".to_string(),
-        ("settings", _) => "⚙️ Settings...".to_string(),
-        ("quit", _) => "❌ Quit".to_string(),
-        ("not_logged_in", _) => "Not logged in".to_string(),
-        ("loading", _) => "Loading...".to_string(),
-        ("reset", _) => "Reset".to_string(),
-        ("reset_done", _) => "Reset done".to_string(),
-        ("reset_unknown", _) => "Reset time unknown".to_string(),
-        ("left", _) => "left".to_string(),
-        ("usage_status", _) => "Usage Status".to_string(),
-        ("plan", _) => "Plan".to_string(),
-        ("token_spend", _) => "Token Spend".to_string(),
-        ("edit_predictions", _) => "Edit Predictions".to_string(),
-        ("overdue_field", _) => "Overdue".to_string(),
-        ("overdue_yes", _) => "Yes".to_string(),
-        ("overdue_no", _) => "No".to_string(),
-        ("status_normal_short", _) => "Normal".to_string(),
-        ("included", _) => "Included".to_string(),
-        ("ghcp_inline", _) => "Inline".to_string(),
-        ("ghcp_chat", _) => "Chat".to_string(),
-        ("ghcp_premium", _) => "Premium".to_string(),
-        ("windsurf_daily_quota_usage", _) => "Daily quota usage".to_string(),
-        ("windsurf_weekly_quota_usage", _) => "Weekly quota usage".to_string(),
-        ("windsurf_extra_usage_balance", _) => "Extra usage balance".to_string(),
-        ("windsurf_credits_left", _) => "Credits left".to_string(),
-        ("windsurf_prompt_credits_left", _) => "Prompt credits left".to_string(),
-        ("windsurf_addon_credits_available", _) => "Add-on credits available".to_string(),
-        ("subscription_reset", _) => "Subscription reset".to_string(),
-        ("more_platforms", _) => "More platforms".to_string(),
-        ("no_platform_selected", _) => "No tray platforms selected".to_string(),
-
-        _ => key.to_string(),
-    }
-}
+include!("tray_i18n.rs");

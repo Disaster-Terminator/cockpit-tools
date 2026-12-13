@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { PlatformId } from '../types/platform';
 import { emitAccountsChanged, emitCurrentAccountChanged } from '../utils/accountSyncEvents';
+import { replaceLegacyAccountDisplayCache, toProviderAccountDisplayCache } from '../utils/providerAccountDisplayCache';
 
 type ProviderUsage = {
   inlineSuggestionsUsedPercent: number | null;
@@ -48,8 +49,11 @@ type ProviderStoreOptions = {
   platformId: PlatformId;
   currentAccountIdKey?: string;
   resolveCurrentAccountId?: () => Promise<string | null>;
+  /** 后端可能合法返回 null（如关闭「切号同步官方登录」），允许清空当前账号。 */
+  acceptEmptyCurrentAccountId?: boolean;
   persistCurrentAccountId?: boolean;
   hydrateCurrentAccountId?: boolean;
+  preserveSourceQuota?: boolean;
 };
 
 export interface ProviderAccountStoreState<TAccount> {
@@ -61,6 +65,7 @@ export interface ProviderAccountStoreState<TAccount> {
   setCurrentAccountId: (accountId: string | null) => void;
   fetchAccounts: () => Promise<void>;
   switchAccount: (accountId: string) => Promise<void>;
+  touchLastUsed: (accountId: string) => void;
   deleteAccounts: (accountIds: string[]) => Promise<void>;
   refreshToken: (accountId: string) => Promise<void>;
   refreshAllTokens: () => Promise<void>;
@@ -77,19 +82,26 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
 ) {
   const currentAccountIdKey = options?.currentAccountIdKey ?? null;
   const hasCurrentAccountResolver = typeof options?.resolveCurrentAccountId === 'function';
+  const acceptEmptyCurrentAccountId = options?.acceptEmptyCurrentAccountId === true;
   const shouldPersistCurrentAccountId =
     options?.persistCurrentAccountId ?? !hasCurrentAccountResolver;
   const shouldHydrateCurrentAccountId =
     options?.hydrateCurrentAccountId ?? shouldPersistCurrentAccountId;
   let allowNextEmptyAccountList = false;
   let allowNextEmptyCurrentAccountId = false;
+  let fetchAccountsSeq = { current: 0 };
+  let fetchCurrentAccountSeq = 0;
 
   const loadCachedAccounts = (): TAccount[] => {
     try {
       const raw = localStorage.getItem(cacheKey);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as TAccount[]) : [];
+      if (!Array.isArray(parsed)) return [];
+      const cached = parsed.filter((account): account is TAccount => typeof account?.id === 'string')
+        .map(account => toProviderAccountDisplayCache(account, options.platformId));
+      replaceLegacyAccountDisplayCache(cacheKey, raw, JSON.stringify(cached));
+      return cached;
     } catch {
       return [];
     }
@@ -97,7 +109,7 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
 
   const persistAccountsCache = (accounts: TAccount[]) => {
     try {
-      localStorage.setItem(cacheKey, JSON.stringify(accounts));
+      localStorage.setItem(cacheKey, JSON.stringify(accounts.map(account => toProviderAccountDisplayCache(account, options.platformId))));
     } catch {
       // ignore cache write failures
     }
@@ -178,7 +190,7 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
         ...account,
         email,
         plan_type: mapper.getPlanBadge(account),
-        quota,
+        quota: options.preserveSourceQuota ? account.quota : quota,
       };
     });
   };
@@ -190,6 +202,7 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
     error: null,
 
     fetchCurrentAccountId: async () => {
+      const requestId = ++fetchCurrentAccountSeq;
       const accounts = get().accounts;
 
       if (accounts.length === 0) {
@@ -207,10 +220,14 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
 
       try {
         const resolvedAccountId = await options.resolveCurrentAccountId();
+        if (requestId !== fetchCurrentAccountSeq) {
+          return get().currentAccountId;
+        }
         if (
           !resolvedAccountId &&
           get().currentAccountId &&
           accounts.length > 0 &&
+          !acceptEmptyCurrentAccountId &&
           !allowNextEmptyCurrentAccountId
         ) {
           console.warn(
@@ -224,26 +241,36 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
         persistCurrentAccountId(currentAccountId);
         return currentAccountId;
       } catch (error) {
+        if (requestId !== fetchCurrentAccountSeq) {
+          return get().currentAccountId;
+        }
         console.error(`[Provider Store] Failed to resolve current account for ${cacheKey}:`, error);
         const currentAccountId = normalizeCurrentAccountId(get().currentAccountId, accounts);
         set({ currentAccountId });
         persistCurrentAccountId(currentAccountId);
         return currentAccountId;
       } finally {
-        allowNextEmptyCurrentAccountId = false;
+        if (requestId === fetchCurrentAccountSeq) {
+          allowNextEmptyCurrentAccountId = false;
+        }
       }
     },
 
     setCurrentAccountId: (accountId: string | null) => {
+      fetchCurrentAccountSeq += 1;
       const currentAccountId = normalizeCurrentAccountId(accountId, get().accounts);
       set({ currentAccountId });
       persistCurrentAccountId(currentAccountId);
     },
 
     fetchAccounts: async () => {
+      const requestId = ++fetchAccountsSeq.current;
       set({ loading: true, error: null });
       try {
         const accounts = await service.listAccounts();
+        if (requestId !== fetchAccountsSeq.current) {
+          return;
+        }
         if (accounts.length === 0 && get().accounts.length > 0 && !allowNextEmptyAccountList) {
           console.warn(`[Provider Store] 忽略异常空账号列表，保留本地缓存: ${cacheKey}`);
           set({ loading: false });
@@ -255,9 +282,14 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
         persistAccountsCache(mapped);
         await get().fetchCurrentAccountId();
       } catch (e) {
+        if (requestId !== fetchAccountsSeq.current) {
+          return;
+        }
         set({ error: String(e), loading: false });
       } finally {
-        allowNextEmptyAccountList = false;
+        if (requestId === fetchAccountsSeq.current) {
+          allowNextEmptyAccountList = false;
+        }
       }
     },
 
@@ -298,13 +330,32 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
 
     switchAccount: async (accountId: string) => {
       await service.injectAccount(accountId);
-      get().setCurrentAccountId(accountId);
-      await get().fetchAccounts();
+      // acceptEmpty：以后端为准（如 Grok 关闭「切号同步官方登录」时无当前账号）。
+      // 其他平台仍乐观写入当前账号，再拉取列表/状态。
+      if (acceptEmptyCurrentAccountId && hasCurrentAccountResolver) {
+        allowNextEmptyCurrentAccountId = true;
+        get().touchLastUsed(accountId);
+        await get().fetchAccounts();
+      } else {
+        get().setCurrentAccountId(accountId);
+        get().touchLastUsed(accountId);
+        await get().fetchAccounts();
+      }
       await emitCurrentAccountChanged({
         platformId: options.platformId,
-        accountId: get().currentAccountId ?? accountId,
+        accountId: get().currentAccountId,
         reason: 'switch',
       });
+    },
+
+    touchLastUsed: (accountId: string) => {
+      const accounts = get().accounts.map((account) => {
+        if (account.id !== accountId) return account;
+        // 后端以秒级 UTC 时间戳存储 last_used，这里也用秒，保持与 fetchAccounts 回流值一致
+        return { ...account, last_used: Math.floor(Date.now() / 1000) };
+      });
+      set({ accounts });
+      persistAccountsCache(accounts);
     },
 
     refreshToken: async (accountId: string) => {

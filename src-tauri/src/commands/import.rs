@@ -8,18 +8,16 @@ pub async fn import_from_old_tools() -> Result<Vec<models::Account>, String> {
 }
 
 #[tauri::command]
-pub async fn import_fingerprints_from_old_tools() -> Result<usize, String> {
-    modules::import::import_fingerprints_from_old_tools_logic().await
-}
+pub async fn import_from_local(
+    app: AppHandle,
+    runtime_target: Option<String>,
+) -> Result<models::Account, String> {
+    use super::account::{normalize_antigravity_runtime_target, AntigravityRuntimeTarget};
 
-#[tauri::command]
-pub async fn import_fingerprints_from_json(json_content: String) -> Result<usize, String> {
-    modules::import::import_fingerprints_from_json_logic(json_content).await
-}
-
-#[tauri::command]
-pub async fn import_from_local(app: AppHandle) -> Result<models::Account, String> {
-    let account = modules::import::import_from_local_logic().await?;
+    let account = match normalize_antigravity_runtime_target(runtime_target.as_deref()) {
+        AntigravityRuntimeTarget::Legacy => modules::import::import_from_desktop_logic().await?,
+        AntigravityRuntimeTarget::Ide => modules::import::import_from_local_logic().await?,
+    };
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
 }
@@ -51,22 +49,5 @@ pub async fn export_accounts(account_ids: Vec<String>) -> Result<String, String>
         }
     }
 
-    #[derive(serde::Serialize)]
-    struct SimpleAccount {
-        email: String,
-        refresh_token: String,
-    }
-
-    let simplified: Vec<SimpleAccount> = accounts_to_export
-        .into_iter()
-        .map(|account| SimpleAccount {
-            email: account.email,
-            refresh_token: account.token.refresh_token,
-        })
-        .collect();
-
-    let json =
-        serde_json::to_string_pretty(&simplified).map_err(|e| format!("序列化失败: {}", e))?;
-
-    Ok(json)
+    modules::import::serialize_accounts_for_export(accounts_to_export)
 }

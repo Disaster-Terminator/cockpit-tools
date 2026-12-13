@@ -1,14 +1,11 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import type { VersionJumpInfo } from '../types/updater';
 import { X, Sparkles, PartyPopper } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useEscClose } from '../hooks/useEscClose';
+import { prependUpdaterReleaseHighlights } from '../utils/updaterReleaseNotes';
 import './UpdateNotification.css';
-
-interface VersionJumpInfo {
-  previous_version: string;
-  current_version: string;
-  release_notes: string;
-  release_notes_zh: string;
-}
 
 interface VersionJumpNotificationProps {
   info: VersionJumpInfo;
@@ -20,6 +17,23 @@ export const VersionJumpNotification: React.FC<VersionJumpNotificationProps> = (
   onClose,
 }) => {
   const { t, i18n } = useTranslation();
+  const [localNotes, setLocalNotes] = useState<{ release_notes: string; release_notes_zh: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let pendingLoaded = false;
+    setLocalNotes(null);
+    type Notes = { release_notes: string; release_notes_zh: string };
+    void invoke<Notes>('get_bundled_release_notes', { version: info.current_version })
+      .then((notes) => { if (active && !pendingLoaded) setLocalNotes(notes); })
+      .catch((error) => { console.error('Failed to read bundled release notes:', error); });
+    void invoke<Notes | null>('get_pending_release_notes', { version: info.current_version })
+      .then((notes) => { if (active && notes) { pendingLoaded = true; setLocalNotes(notes); } })
+      .catch((error) => { console.error('Failed to read pending release notes:', error); });
+    return () => { active = false; };
+  }, [info.current_version]);
+
+  useEscClose(true, onClose);
 
   useEffect(() => {
     const perfWindow = window as Window & {
@@ -39,10 +53,15 @@ export const VersionJumpNotification: React.FC<VersionJumpNotificationProps> = (
 
   const releaseNotes = useMemo(() => {
     const isZh = i18n.language.startsWith('zh');
-    return isZh && info.release_notes_zh
-      ? info.release_notes_zh
-      : info.release_notes;
-  }, [info, i18n.language]);
+    const notes = isZh && localNotes?.release_notes_zh
+      ? localNotes.release_notes_zh
+      : localNotes?.release_notes || '';
+    return prependUpdaterReleaseHighlights(
+      info.current_version,
+      notes,
+      i18n.language,
+    );
+  }, [info.current_version, localNotes, i18n.language]);
 
   const formattedNotes = useMemo(() => {
     const formatStartedAt = performance.now();
@@ -86,7 +105,7 @@ export const VersionJumpNotification: React.FC<VersionJumpNotificationProps> = (
   }, [releaseNotes]);
 
   return (
-    <div className="modal-overlay update-overlay" onClick={onClose}>
+    <div className="modal-overlay update-overlay">
       <div className="modal update-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 className="update-modal-title">
